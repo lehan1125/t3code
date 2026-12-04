@@ -254,7 +254,40 @@ describe("workspace file metadata", () => {
       expect(read.contents).toBe("replacement");
     }),
   );
+});
 
+describe("readFile", () => {
+  it.effect("reads the file afresh when it is reopened after another client changed it", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const query = h.commands.readFile({
+        environmentId: ENVIRONMENT_ID,
+        input: { cwd: "/repo", relativePath: "foo" },
+      });
+      // Stale-while-revalidate refreshes from a task on the registry scheduler;
+      // queue behind it so the read sees the revalidation instead of racing it.
+      const afterScheduledTasks = Effect.callback<void>((resume) => {
+        h.registry.schedulerAsync.makeDispatcher().scheduleTask(() => resume(Effect.void), 0);
+      });
+      const readContents = afterScheduledTasks.pipe(
+        Effect.andThen(AtomRegistry.getResult(h.registry, query, { suspendOnWaiting: true })),
+        Effect.map((result) => result.contents),
+      );
+
+      const closeFile = h.registry.mount(query);
+      expect(yield* readContents).toBe("old");
+      closeFile();
+      yield* afterScheduledTasks;
+
+      // Saved on another device; this client did not write it.
+      h.readResponse.contents = "saved elsewhere";
+      h.registry.mount(query);
+      expect(yield* readContents).toBe("saved elsewhere");
+    }),
+  );
+});
+
+describe("writeFile metadata", () => {
   it.effect("retires a saved overlay after an equal read succeeds, preserving newer drafts", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness();
