@@ -237,10 +237,49 @@ it("keeps the Gemini context accessible and lazily reads and refreshes exact mod
 
   await page.getByRole("button", { name: "Refresh" }).click();
   await vi.waitFor(() => expect(state.summaryRequest).toHaveBeenCalledTimes(2));
-  expect(state.refreshProviders).toHaveBeenCalledExactlyOnceWith({ environmentId, input: {} });
+  expect(state.refreshProviders).toHaveBeenCalledExactlyOnceWith({
+    environmentId,
+    input: { refreshUsage: true },
+  });
   await userEvent.keyboard("{Escape}");
   await expect
     .element(page.getByRole("region", { name: "Recent model usage" }))
     .not.toBeInTheDocument();
   await expect.element(trigger).toHaveFocus();
+});
+
+it("switches the quota meter between Gemini and Claude/GPT buckets", async () => {
+  setup(false);
+  const meter = (model: string) => (
+    <ModelUsageStatus
+      environmentId={environmentId}
+      providerInstanceId={antigravity.instanceId}
+      model={model}
+      providers={[
+        {
+          ...antigravity,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              { id: "gemini-5h", label: "Gemini · 5-hour", kind: "session", usedPercent: 100 },
+              { id: "3p-5h", label: "Claude/GPT · 5-hour", kind: "session", usedPercent: 0 },
+            ],
+          },
+        },
+      ]}
+      sources={[]}
+      contextWindow={null}
+    />
+  );
+  await using screen = await render(meter(gemini));
+  await expect.element(screen.getByRole("button", { name: "Model usage: 0% left" })).toBeVisible();
+  await screen.rerender(meter("claude-opus-5-5"));
+  await screen.getByRole("button", { name: "Model usage: 100% left" }).click();
+  await expect.element(page.getByText("Claude/GPT · 5-hour")).toBeVisible();
+  await expect.element(page.getByText("Gemini · 5-hour")).not.toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await screen.rerender(meter("unknown-model"));
+  await expect
+    .element(screen.getByRole("button", { name: "Model usage", exact: true }))
+    .toBeVisible();
 });

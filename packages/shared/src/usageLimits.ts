@@ -3,6 +3,7 @@ import {
   type ModelSelection,
   type ServerSettings,
   type ProjectId,
+  type ProviderDriverKind,
   resolveProjectProviderInstanceEnabled,
   type UsageLimitsReport,
   type ProviderInstanceId,
@@ -24,7 +25,18 @@ import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
-export function usageWindowMatchesModel(window: ServerProviderUsageWindow, model: string) {
+export function usageWindowMatchesModel(
+  window: ServerProviderUsageWindow,
+  model: string | null,
+  driver?: ProviderDriverKind,
+) {
+  if (driver === "antigravity") {
+    return (
+      (window.id.startsWith("gemini-") && model?.startsWith("gemini-") === true) ||
+      (window.id.startsWith("3p-") && /^(claude|gpt)-/.test(model ?? ""))
+    );
+  }
+  if (model === null) return true;
   return (
     (window.modelIds === undefined || window.modelIds.includes(model)) &&
     (window.providerIds === undefined || window.providerIds.includes(model.split("/")[0] ?? ""))
@@ -36,6 +48,8 @@ export function exhaustedUsageWindow(
   now: number,
   model?: string,
 ) {
+  // Antigravity subscription quotas are advisory and do not select a different model.
+  if (provider?.driver === "antigravity") return undefined;
   const windows = provider?.usageLimits?.windows ?? [];
   const exhausted = windows.filter(
     (window) =>
@@ -983,7 +997,19 @@ export function collectProviderUsageLimits(
     if (!drivers.has(provider.driver) || !provider.usageLimits) continue;
     const accountKey = resolveKey(nativeReport(provider));
     if (routedKeys && (accountKey === null || !routedKeys.has(accountKey))) continue;
-    const snapshot = { provider, limits: provider.usageLimits };
+    const limits = provider.usageLimits;
+    const snapshot = {
+      provider,
+      limits:
+        model !== null && provider.driver === "antigravity"
+          ? {
+              ...limits,
+              windows: limits.windows.filter((w) =>
+                usageWindowMatchesModel(w, model, provider.driver),
+              ),
+            }
+          : limits,
+    };
     const key = accountKey ?? `instance:${provider.instanceId}`;
     const previous = nativeByAccount.get(key);
     const previousUsable = previous ? limitsNotice(previous.usage.limits) === null : false;

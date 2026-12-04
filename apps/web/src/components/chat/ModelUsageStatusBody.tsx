@@ -3,7 +3,7 @@ import {
   type EnvironmentId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import { makeWindow } from "@t3tools/shared/usageFormat";
@@ -190,10 +190,10 @@ export function ModelUsageStatusBody({
     : null;
   const checkedAt =
     newestCheck([
-      summary?.readAt,
       quota.instanceLimits?.checkedAt,
       ...quota.windows.map((window) => window.checkedAt),
     ]) ??
+    summary?.readAt ??
     provider?.checkedAt ??
     context?.updatedAt;
   const modelName =
@@ -211,12 +211,13 @@ export function ModelUsageStatusBody({
     )
       summaryQuery.refresh();
     void settlePromise(() =>
-      refreshUsageLimits(environmentId, async () => {
-        const result = await refreshProviders({ environmentId, input: {} });
-        if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      }),
+      refreshUsageLimits(environmentId, () =>
+        refreshProviders({ environmentId, input: { refreshUsage: true } }),
+      ),
     ).then((result) => {
-      if (result._tag === "Failure") setRefreshError(formatEnvironmentQueryError(result.cause, m));
+      const command = result._tag === "Failure" ? result : result.value;
+      if (command?._tag === "Failure")
+        setRefreshError(formatEnvironmentQueryError(command.cause, m));
       setRefreshing(false);
     });
   };

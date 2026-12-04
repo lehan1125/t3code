@@ -1,4 +1,5 @@
 import {
+  AuthOrchestrationReadScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   UsageDay,
@@ -36,6 +37,8 @@ import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createServerEnvironmentAtoms } from "./server.ts";
+import { createEnvironmentSessionAtoms } from "./session.ts";
+import { runAtomCommand } from "./runtime.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("usage-environment"),
@@ -52,8 +55,9 @@ const INPUT: UsageSummaryInput = {
 
 const CONFIG = {
   settings: DEFAULT_SERVER_SETTINGS,
+  providers: [],
   environment: { serverVersion: "0.0.1", capabilities: {} },
-} as ServerConfig;
+} as unknown as ServerConfig;
 
 const PRICING = { status: "unavailable" as const, source: "test", fetchedAt: null, knownModels: 0 };
 
@@ -81,12 +85,16 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
     input: UsageSummaryInput,
   ) => Effect.Effect<void, UsageReadError> = () => Effect.void,
   sources: (input: UsageSummaryInput) => readonly UsageSource[] = () => [],
+  refreshProviders: (input: { readonly refreshUsage?: boolean }) => Effect.Effect<void> = () =>
+    Effect.void,
 ) {
   const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
   let settings = DEFAULT_SERVER_SETTINGS;
   let requests = 0;
   const inputs: UsageSummaryInput[] = [];
   const client = {
+    [WS_METHODS.serverRefreshProviders]: (input: { readonly refreshUsage?: boolean }) =>
+      refreshProviders(input).pipe(Effect.as({ providers: [] })),
     [WS_METHODS.serverRefreshUsageRates]: () => Effect.succeed(PRICING),
     [WS_METHODS.subscribeServerConfig]: () =>
       Stream.concat(
@@ -201,12 +209,58 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
   return {
     registry,
     atoms,
+    runtime,
     requests: () => requests,
     inputs: () => inputs,
     updateSettings,
     summary: (input = INPUT) => atoms.usageSummary({ environmentId: TARGET.environmentId, input }),
   };
 });
+
+it.effect("sends an explicit quota refresh while a routine provider refresh is in flight", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    const calls: boolean[] = [];
+    const { runtime, atoms } = yield* makeHarness(undefined, undefined, (input) => {
+      calls.push(input.refreshUsage === true);
+      return input.refreshUsage
+        ? Effect.void
+        : Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(finish)));
+    });
+    const environmentId = TARGET.environmentId;
+    const grant = createEnvironmentSessionAtoms(runtime).sessionStateAtom(environmentId);
+    const registry = AtomRegistry.make({
+      initialValues: [
+        Atom.initialValue(
+          grant,
+          AsyncResult.success({
+            authenticated: true,
+            auth: {
+              policy: "remote-reachable",
+              bootstrapMethods: [],
+              sessionMethods: [],
+              sessionCookieName: "test",
+            },
+            permissions: [AuthOrchestrationReadScope],
+            scopes: [AuthOrchestrationReadScope],
+          }),
+          { skipInitialRun: true },
+        ),
+      ],
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+    const run = (input: { readonly refreshUsage?: boolean }) =>
+      runAtomCommand(registry, atoms.refreshProviders, { environmentId, input });
+    const routine = run({});
+    yield* Deferred.await(started);
+    const forced = yield* Effect.promise(() => run({ refreshUsage: true }));
+    expect(forced._tag).toBe("Success");
+    expect(calls).toEqual([false, true]);
+    yield* Deferred.succeed(finish, undefined);
+    expect((yield* Effect.promise(() => routine))._tag).toBe("Success");
+  }),
+);
 
 function settledSummary<E>(
   registry: AtomRegistry.AtomRegistry,

@@ -41,10 +41,12 @@ export function resolveThreadDetailsLimits(
     provider.usageLimits;
   if (!own) return null;
   const hubs = instanceHubs(provider, sources);
-  const limits =
-    model === null
-      ? own
-      : { ...own, windows: own.windows.filter((window) => usageWindowMatchesModel(window, model)) };
+  const limits = {
+    ...own,
+    windows: own.windows.filter((window) =>
+      usageWindowMatchesModel(window, model, provider.driver),
+    ),
+  };
   const ownLimits: ThreadDetailsLimits = { kind: "instance", limits };
   if (limitsNotice(own) === null || hubs.length === 0) return ownLimits;
   // An instance sent to a hub reads no limits of its own; its hub pools the accounts it spends.

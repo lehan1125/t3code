@@ -1,6 +1,7 @@
 import {
   providerInstanceConfigEnabledFlag,
   ProviderInstanceId,
+  ProviderSetupError,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
   type ProviderInstanceEnvironment,
@@ -44,6 +45,31 @@ export class ProviderInstanceRegistry extends Context.Service<
     readonly subscribeChanges: Effect.Effect<PubSub.Subscription<void>, never, Scope.Scope>;
   }
 >()("t3/provider/ProviderInstanceRegistry") {}
+
+/** Other built-in providers already refresh their limits during the ordinary health check. */
+export const refreshAntigravityUsage = Effect.fn(
+  "ProviderInstanceRegistry.refreshAntigravityUsage",
+)(function* (registry: ProviderInstanceRegistry["Service"], instanceId?: ProviderInstanceId) {
+  for (const instance of yield* registry.listInstances) {
+    if (
+      instance.driverKind !== "antigravity" ||
+      !instance.enabled ||
+      (instanceId !== undefined && instanceId !== instance.instanceId) ||
+      !instance.snapshot.refreshUsage
+    )
+      continue;
+    yield* instance.snapshot.refreshUsage.pipe(
+      Effect.mapError(
+        (error) =>
+          new ProviderSetupError({
+            instanceId: instance.instanceId,
+            operation: "refresh-usage",
+            detail: error.message,
+          }),
+      ),
+    );
+  }
+});
 
 interface InstanceSecrets {
   readonly environment: ResolvedProviderInstanceEnvironment;

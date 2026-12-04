@@ -14,8 +14,7 @@ import { CircleAlertIcon, ChevronDownIcon, InfoIcon, SlidersHorizontalIcon } fro
 import { T, useGT, useLocale, useMessages, Var } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Cause from "effect/Cause";
+import { formatEnvironmentQueryError } from "~/state/query";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 import {
   updatingProvidersLabel,
@@ -203,6 +202,7 @@ export function UsagePage() {
   const metric = preferences.metric;
   const showingLimits = metric === "limits";
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [limitsRefreshError, setLimitsRefreshError] = useState<string | null>(null);
   const refreshingRef = useRef(false);
   const modalActionsRef = useRef<DialogPrimitive.Root.Actions | null>(null);
   const [priceDialog, setPriceDialog] = useState<{ readonly model?: string } | null>(null);
@@ -258,14 +258,21 @@ export function UsagePage() {
           if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
             return refreshUsageLimits(
               environmentId,
-              () => refreshProviders({ environmentId, input: {} }),
+              () =>
+                refreshProviders({ environmentId, input: automatic ? {} : { refreshUsage: true } }),
               automatic,
             );
           }
         }),
       ),
     ).then((result) => {
-      if (!AsyncResult.isSuccess(result)) throw Cause.squash(result.cause);
+      const failure =
+        result._tag === "Failure"
+          ? result
+          : result.value.find((entry) => entry?._tag === "Failure");
+      setLimitsRefreshError(
+        failure?._tag === "Failure" ? formatEnvironmentQueryError(failure.cause, m) : null,
+      );
     });
   const onUsageKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (
@@ -523,6 +530,11 @@ export function UsagePage() {
 
         <ScrollArea className="min-h-0 flex-1" observeContent>
           <WorkspacePageContainer width="wide">
+            {showingLimits && limitsRefreshError && (
+              <p role="alert" className="text-sm text-destructive">
+                {limitsRefreshError}
+              </p>
+            )}
             {selectedEnvironments.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {environments.length === 0

@@ -2617,6 +2617,12 @@ export const layerWsRpc = (
             if (input.reloadSecrets === true && input.instanceId === undefined) {
               yield* invalidateSettingsSecrets(secretResolver, serverSettings.getSettings);
             }
+            if (input.refreshUsage === true) {
+              yield* ProviderInstanceRegistry.refreshAntigravityUsage(
+                providerInstances,
+                input.instanceId,
+              );
+            }
             // Await refresh; RPC scope closure would interrupt a fork before the hub answered.
             if (input.instanceId === undefined) {
               yield* usageLimitSources.refresh;
