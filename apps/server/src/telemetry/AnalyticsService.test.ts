@@ -118,12 +118,19 @@ const recordTwentyEvents = Effect.gen(function* () {
   }
 });
 
+interface AnalyticsTestOptions {
+  readonly policy?: ManagedPolicyDocument;
+  readonly telemetryConfigured?: boolean;
+  readonly telemetryEnv?: { readonly T3CODE_TELEMETRY_ENABLED?: boolean };
+}
+
 const analyticsLayerWith = (
   client: HttpClient.HttpClient,
-  policy?: ManagedPolicyDocument,
-  telemetryEnv: { readonly T3CODE_TELEMETRY_ENABLED?: boolean } = {
-    T3CODE_TELEMETRY_ENABLED: true,
-  },
+  {
+    policy,
+    telemetryConfigured = true,
+    telemetryEnv = { T3CODE_TELEMETRY_ENABLED: true },
+  }: AnalyticsTestOptions = {},
 ) =>
   AnalyticsService.layer.pipe(
     Layer.provideMerge(
@@ -133,8 +140,12 @@ const analyticsLayerWith = (
       ConfigProvider.layer(
         ConfigProvider.fromUnknown({
           ...telemetryEnv,
-          T3CODE_TELEMETRY_KEY: "phc_test_key",
-          T3CODE_TELEMETRY_HOST: "http://localhost",
+          ...(telemetryConfigured
+            ? {
+                T3CODE_TELEMETRY_ANALYTICS_KEY: "phc_test_key",
+                T3CODE_TELEMETRY_URL: "http://localhost",
+              }
+            : {}),
         }),
       ),
     ),
@@ -156,13 +167,16 @@ const analyticsLayerWith = (
 const sendFor = (
   minutes: number,
   respond: Respond,
-  record: Effect.Effect<
-    void,
-    never,
-    AnalyticsService.AnalyticsService | Effect.Services<typeof getTelemetryIdentity>
-  > = recordTwentyEvents,
-  policy?: ManagedPolicyDocument,
-  telemetryEnv?: Parameters<typeof analyticsLayerWith>[2],
+  {
+    record = recordTwentyEvents,
+    ...options
+  }: AnalyticsTestOptions & {
+    readonly record?: Effect.Effect<
+      void,
+      never,
+      AnalyticsService.AnalyticsService | Effect.Services<typeof getTelemetryIdentity>
+    >;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const batches: Array<ReadonlyArray<SentEvent>> = [];
@@ -177,7 +191,7 @@ const sendFor = (
         return yield* respond(request);
       }),
     );
-    const runtimeLayer = analyticsLayerWith(client, policy, telemetryEnv);
+    const runtimeLayer = analyticsLayerWith(client, options);
 
     yield* Effect.gen(function* () {
       yield* record;
@@ -191,12 +205,15 @@ const sendFor = (
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService test", (it) => {
   it.effect("waits for desktop shell consent and honors a late telemetry opt-out", () =>
     Effect.gen(function* () {
-      const env: NodeJS.ProcessEnv = { T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1" };
-      const batches = yield* sendFor(
-        0,
-        respondWithStatus(204),
-        Effect.gen(function* () {
+      const env: NodeJS.ProcessEnv = {
+        T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
+        T3CODE_TELEMETRY_URL: "http://localhost",
+      };
+      const batches = yield* sendFor(0, respondWithStatus(204), {
+        telemetryConfigured: false,
+        record: Effect.gen(function* () {
           const analytics = yield* AnalyticsService.AnalyticsService;
+          env.T3CODE_TELEMETRY_ANALYTICS_KEY = "phc_test_key";
           yield* analytics.record("test.before-discovery");
           yield* analytics.flush;
           env.T3CODE_TELEMETRY_ENABLED = "false";
@@ -207,7 +224,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
           yield* analytics.record("test.allowed");
           yield* analytics.flush;
         }),
-      ).pipe(Effect.provideService(HostProcess.Environment, env));
+      }).pipe(Effect.provideService(HostProcess.Environment, env));
       assert.deepEqual(
         batches.flat().map((event) => event.event),
         ["test.allowed"],
@@ -218,10 +235,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
   it.effect("sends nothing while DO_NOT_TRACK is set", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = { DO_NOT_TRACK: "1" };
-      const batches = yield* sendFor(
-        0,
-        respondWithStatus(204),
-        Effect.gen(function* () {
+      const batches = yield* sendFor(0, respondWithStatus(204), {
+        record: Effect.gen(function* () {
           const analytics = yield* AnalyticsService.AnalyticsService;
           yield* analytics.record("test.do-not-track");
           yield* analytics.flush;
@@ -229,7 +244,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
           yield* analytics.record("test.allowed");
           yield* analytics.flush;
         }),
-      ).pipe(Effect.provideService(HostProcess.Environment, env));
+      }).pipe(Effect.provideService(HostProcess.Environment, env));
       assert.deepEqual(
         batches.flat().map((event) => event.event),
         ["test.allowed"],
@@ -239,16 +254,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
 
   it.effect("sends an anonymous event under its own id and without the install id", () =>
     Effect.gen(function* () {
-      const batches = yield* sendFor(
-        0,
-        respondWithStatus(204),
-        Effect.gen(function* () {
+      const batches = yield* sendFor(0, respondWithStatus(204), {
+        record: Effect.gen(function* () {
           const analytics = yield* AnalyticsService.AnalyticsService;
           yield* analytics.record("test.linked");
           yield* analytics.record("test.anonymous", {}, { anonymous: true });
           yield* analytics.flush;
         }),
-      );
+      });
       assert.equal(batches.length, 2);
       const [linked, anonymous] = batches.map(([event]) => event);
 
@@ -263,10 +276,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
 
   it.effect("client owner reports cannot use up the server's owner cap", () =>
     Effect.gen(function* () {
-      const batches = yield* sendFor(
-        10,
-        respondWithStatus(204),
-        Effect.gen(function* () {
+      const batches = yield* sendFor(10, respondWithStatus(204), {
+        record: Effect.gen(function* () {
           const analytics = yield* AnalyticsService.AnalyticsService;
           yield* analytics.recordOwners(
             Array.from({ length: 1_001 }, (_, index) => ({
@@ -279,7 +290,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
           yield* analytics.flush;
           yield* analytics.recordOwners([{ source: "connect", ownerId: "a".repeat(64) }], "server");
         }),
-      );
+      });
       const owners = batches.flat().map((event) => event.properties.observedBy);
 
       assert.equal(owners.filter((observedBy) => observedBy === "client").length, 1_000);
@@ -315,14 +326,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
     () =>
       Effect.gen(function* () {
         const policy = { schemaVersion: 1, organization: "Example Corp" } as const;
-        const allowed = yield* sendFor(1, respondWithStatus(204), recordTwentyEvents, {
-          ...policy,
-          limits: { telemetry: true },
+        const allowed = yield* sendFor(1, respondWithStatus(204), {
+          policy: { ...policy, limits: { telemetry: true } },
         });
         assert.equal(allowed.length, 1);
-        const denied = yield* sendFor(1, respondWithStatus(204), recordTwentyEvents, {
-          ...policy,
-          limits: { telemetry: false },
+        const denied = yield* sendFor(1, respondWithStatus(204), {
+          policy: { ...policy, limits: { telemetry: false } },
         });
         assert.deepEqual(denied, []);
       }),
@@ -330,8 +339,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
 
   it.effect("sends nothing on a CI runner unless the environment opts in", () =>
     Effect.gen(function* () {
-      const onCi = (telemetryEnv: Parameters<typeof analyticsLayerWith>[2]) =>
-        sendFor(1, respondWithStatus(204), recordTwentyEvents, undefined, telemetryEnv).pipe(
+      const onCi = (telemetryEnv: NonNullable<AnalyticsTestOptions["telemetryEnv"]>) =>
+        sendFor(1, respondWithStatus(204), { telemetryEnv }).pipe(
           Effect.provideService(HostProcess.Environment, { GITHUB_ACTIONS: "true" }),
         );
       assert.deepEqual(yield* onCi({}), []);
@@ -372,8 +381,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       const layerConfig = ConfigProvider.layer(
         ConfigProvider.fromUnknown({
           T3CODE_TELEMETRY_ENABLED: true,
-          T3CODE_TELEMETRY_KEY: "phc_test_key",
-          T3CODE_TELEMETRY_HOST: "http://localhost",
+          T3CODE_TELEMETRY_ANALYTICS_KEY: "phc_test_key",
+          T3CODE_TELEMETRY_URL: "http://localhost",
           T3CODE_TELEMETRY_FLUSH_BATCH_SIZE: 20,
           // A name its user chose; only the family may leave the machine.
           WSL_DISTRO_NAME: "Acme-Client-Secret-Ubuntu",
@@ -479,8 +488,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       const layerConfig = ConfigProvider.layer(
         ConfigProvider.fromUnknown({
           T3CODE_TELEMETRY_ENABLED: false,
-          T3CODE_TELEMETRY_KEY: "phc_test_key",
-          T3CODE_TELEMETRY_HOST: "http://localhost",
+          T3CODE_TELEMETRY_ANALYTICS_KEY: "phc_test_key",
+          T3CODE_TELEMETRY_URL: "http://localhost",
         }),
       );
       const layerBatchServer = HttpServer.serve(
@@ -510,6 +519,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       }).pipe(Effect.provide(layerRuntime));
 
       assert.deepEqual(capturedPaths, []);
+    }),
+  );
+
+  it.effect("collects and sends no analytics without an explicit collector and key", () =>
+    Effect.gen(function* () {
+      const batches = yield* sendFor(1, respondWithStatus(204), { telemetryConfigured: false });
+      assert.deepEqual(batches, []);
     }),
   );
 });
