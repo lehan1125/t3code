@@ -302,6 +302,9 @@ import {
   ProjectListEntriesResult,
   ProjectListIgnoredFilesInput,
   ProjectListIgnoredFilesResult,
+  ProjectMutateEntryError,
+  ProjectMutateEntryInput,
+  ProjectMutateEntryResult,
   ProjectReadFileError,
   ProjectReadFileInput,
   ProjectReadFileResult,
@@ -497,6 +500,7 @@ export const WS_METHODS = {
   projectsSearchContents: "projects.searchContents",
   projectsSearchEntries: "projects.searchEntries",
   projectsWriteFile: "projects.writeFile",
+  projectsMutateEntry: "projects.mutateEntry",
   projectsMutate: "projects.mutate",
   projectsEnsureScratch: "projects.ensureScratch",
   projectsCreateNew: "projects.createNew",
@@ -1679,6 +1683,12 @@ const WsProjectsWriteFileRpc = Rpc.make(WS_METHODS.projectsWriteFile, {
   error: Schema.Union([ProjectWriteFileError, EnvironmentAuthorizationError]),
 });
 
+const WsProjectsMutateEntryRpc = Rpc.make(WS_METHODS.projectsMutateEntry, {
+  payload: ProjectMutateEntryInput,
+  success: ProjectMutateEntryResult,
+  error: Schema.Union([ProjectMutateEntryError, EnvironmentAuthorizationError]),
+});
+
 const WsProjectsMutateRpc = Rpc.make(WS_METHODS.projectsMutate, {
   payload: ProjectMutation,
   success: Project,
@@ -2659,6 +2669,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
   WsProjectsWriteFileRpc,
+  WsProjectsMutateEntryRpc,
   WsProjectsMutateRpc,
   WsShellOpenInEditorRpc,
   WsFilesystemBrowseRpc,

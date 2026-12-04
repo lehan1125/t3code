@@ -215,12 +215,12 @@ function BackgroundActivityAdvancedDialog({
             <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 space-y-1">
                 <div className="text-sm font-medium">
-                  <T>Provider health interval</T>
+                  <T>Provider health and usage refresh interval</T>
                 </div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
                   <T>
-                    Refresh provider availability, versions, and auth state. Model catalog updates
-                    follow Provider update checks.
+                    Refresh provider availability, versions, auth state, and usage limits, including
+                    external usage sources. Model catalog updates follow Provider update checks.
                   </T>
                 </p>
               </div>

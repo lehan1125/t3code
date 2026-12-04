@@ -86,6 +86,7 @@ import {
   ProjectSearchContentsError,
   ProjectSearchEntriesError,
   ProjectWriteFileError,
+  ProjectMutateEntryError,
   ProjectMutationError,
   ProviderUploadFeedbackError,
   ProviderSetupError,
@@ -3179,6 +3180,14 @@ export const layerWsRpc = (
                 }),
             ),
           ),
+        [WS_METHODS.projectsMutateEntry]: (input) =>
+          workspaceFileSystem
+            .mutateEntry(input)
+            .pipe(
+              Effect.mapError(
+                (cause) => new ProjectMutateEntryError({ message: cause.message, cause }),
+              ),
+            ),
         [WS_METHODS.projectsMutate]: (mutation) =>
           startup.enqueueCommand(mutateProject(mutation)).pipe(
             Effect.mapError(

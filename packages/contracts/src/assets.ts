@@ -127,9 +127,17 @@ const FileAttachmentCreateUploadUrlInput = Schema.Struct({
   ),
 });
 
-export const AttachmentCreateUploadUrlInput = Schema.Union([
+export const ChatAttachmentCreateUploadUrlInput = Schema.Union([
   ImageAttachmentCreateUploadUrlInput,
   FileAttachmentCreateUploadUrlInput,
+]);
+
+export const AttachmentCreateUploadUrlInput = Schema.Union([
+  ImageAttachmentCreateUploadUrlInput,
+  FileAttachmentCreateUploadUrlInput.mapFields((fields) => ({
+    ...fields,
+    purpose: Schema.optionalKey(Schema.Literal("workspace")),
+  })),
 ]);
 export type AttachmentCreateUploadUrlInput = typeof AttachmentCreateUploadUrlInput.Type;
 

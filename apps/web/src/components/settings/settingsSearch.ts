@@ -885,7 +885,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
     searchTerms: [
       msg(
-        "balanced performance battery saver advanced git fetch provider health refresh host power monitor idle policy",
+        "balanced performance battery saver advanced git fetch provider health usage limits quota refresh host power monitor idle policy",
       ),
     ],
   },
@@ -1118,10 +1118,12 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "provider-health-check-interval",
-    title: msg("Health check interval"),
+    title: msg("Health and usage refresh interval"),
     to: "/settings/providers",
     searchTerms: [
-      msg("refresh availability versions auth state models background probes seconds off"),
+      msg(
+        "refresh availability versions auth state models usage limits quota background probes seconds off",
+      ),
     ],
     providerSettingsOnly: true,
   },

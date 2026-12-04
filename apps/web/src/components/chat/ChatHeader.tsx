@@ -45,6 +45,9 @@ import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { ModelUsageStatus } from "./ModelUsageStatus";
+import type { ThreadDetailsUsageInput } from "./ThreadDetailsUsage";
+import { ServerStatus } from "./ServerStatus";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -56,6 +59,8 @@ interface ChatHeaderProps {
   parentThreadLink: { threadId: ThreadId; title: string } | null;
   onOpenThread: (threadId: ThreadId) => void;
   rightPanelOpen: boolean;
+  serverStatusVisible: boolean;
+  modelUsage: ThreadDetailsUsageInput;
   onNewThreadInProject: () => void;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
@@ -81,6 +86,8 @@ export const ChatHeader = memo(function ChatHeader({
   parentThreadLink,
   onOpenThread,
   rightPanelOpen,
+  serverStatusVisible,
+  modelUsage,
   onNewThreadInProject,
   onOpenProjectSettings,
   onFindInThread,
@@ -254,8 +261,8 @@ export const ChatHeader = memo(function ChatHeader({
     <div
       ref={breadcrumbContainerRef}
       className={cn(
-        "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
-        rightPanelOpen ? "pr-10" : "pr-24",
+        "@container flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
+        rightPanelOpen ? "pr-10" : "pr-28 sm:pr-24",
       )}
       onContextMenu={handleHeaderContextMenu}
     >
@@ -265,7 +272,7 @@ export const ChatHeader = memo(function ChatHeader({
       >
         {activeProject ? (
           <>
-            <WorkspaceBreadcrumbItem className="shrink">
+            <WorkspaceBreadcrumbItem className="shrink @max-sm:hidden">
               <SharedTooltipTrigger
                 render={
                   <button
@@ -292,7 +299,7 @@ export const ChatHeader = memo(function ChatHeader({
                 />
               </SharedTooltipTrigger>
             </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator>
+            <WorkspaceBreadcrumbSeparator className="@max-sm:hidden">
               <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
             </WorkspaceBreadcrumbSeparator>
           </>
@@ -410,6 +417,16 @@ export const ChatHeader = memo(function ChatHeader({
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+      {serverStatusVisible ? (
+        <div className="flex shrink-0 items-center gap-0.5">
+          <ServerStatus environmentId={activeThreadEnvironmentId} />
+          <ModelUsageStatus
+            key={JSON.stringify([activeThreadEnvironmentId, activeThreadId])}
+            environmentId={activeThreadEnvironmentId}
+            {...modelUsage}
+          />
+        </div>
+      ) : null}
     </div>
   );
 });

@@ -8,18 +8,30 @@ function Probe(props: {
   readonly viewKey: string;
   readonly enabled?: boolean;
   readonly intervalMs?: number | null;
+  readonly minIntervalMs?: number;
   readonly refreshOnShow?: boolean;
 }) {
   useLiveRefresh(props.refresh, {
     key: props.viewKey,
     enabled: props.enabled ?? true,
     ...(props.intervalMs !== undefined ? { intervalMs: props.intervalMs } : {}),
+    ...(props.minIntervalMs !== undefined ? { minIntervalMs: props.minIntervalMs } : {}),
     ...(props.refreshOnShow !== undefined ? { refreshOnShow: props.refreshOnShow } : {}),
   });
   return null;
 }
 
 describe("useLiveRefresh", () => {
+  it("allows a five-second interval for an active detail view", async () => {
+    const refresh = vi.fn();
+    using _timers = fakeTimers({ now: 1_000_000 });
+    await using _screen = await render(
+      <Probe refresh={refresh} viewKey="five-seconds" intervalMs={5_000} minIntervalMs={5_000} />,
+      { router: false },
+    );
+    await act(() => vi.advanceTimersByTime(10_000));
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
   it("with refreshOnShow, reads on every show unless it read within the floor", async () => {
     const refresh = vi.fn();
     // The first enable reads the clock.

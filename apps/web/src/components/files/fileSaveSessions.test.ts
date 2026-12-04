@@ -51,6 +51,55 @@ function setup() {
 }
 
 describe("file save sessions", () => {
+  it("flushes editors opened through a canonical directory alias", async () => {
+    using h = setup();
+    const alias = {
+      ...target,
+      relativePath: "shortcut/edit.txt",
+      resolvedPath: "/workspace/folder/edit.txt",
+    };
+    h.sessions.acquire(alias, h.onPendingChange);
+    h.sessions.change(alias, "alias edit");
+    expect(
+      await h.sessions.flushPaths(
+        target.environmentId,
+        target.cwd,
+        ["folder"],
+        "/workspace/folder",
+      ),
+    ).toEqual([]);
+    expect(h.writes()).toEqual([[alias, "alias edit"]]);
+  });
+
+  it("waits for in-flight writes and reports a failed save before a file mutation", async () => {
+    using h = setup();
+    let finishWrite = () => {};
+    h.persist.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishWrite = () => resolve(AsyncResult.success(undefined));
+        }),
+    );
+    const nested = { ...target, relativePath: "src/file.txt" };
+    h.sessions.acquire(nested, h.onPendingChange);
+    h.sessions.change(nested, "first");
+    await vi.advanceTimersByTimeAsync(500);
+    h.sessions.change(nested, "second");
+    const pending = h.sessions.flushPaths(target.environmentId, target.cwd, ["src"]);
+    finishWrite();
+    expect(await pending).toEqual([]);
+    expect(h.writes()).toEqual([
+      [nested, "first"],
+      [nested, "second"],
+    ]);
+
+    h.persist.mockResolvedValueOnce(AsyncResult.failure(Cause.fail("offline")));
+    h.sessions.change(nested, "unsaved");
+    expect(await h.sessions.flushPaths(target.environmentId, target.cwd, ["src"])).toEqual([
+      "src/file.txt",
+    ]);
+  });
+
   it("debounces edits and clears the pending marker once confirmed", async () => {
     using h = setup();
     h.sessions.acquire(target, h.onPendingChange);

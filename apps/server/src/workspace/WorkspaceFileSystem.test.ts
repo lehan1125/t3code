@@ -12,6 +12,11 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
+import {
+  createPendingAttachmentId,
+  createWorkspaceUploadId,
+  workspaceUploadMarkerDirectory,
+} from "../attachmentStore.ts";
 import { makeFakeWslHost } from "../testUtils/fakeWsl.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -107,6 +112,40 @@ const makeWslHost = Effect.gen(function* () {
 
 it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (it) => {
   describe("getMetadata", () => {
+    it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+      "resolves a parent segment after following a directory symlink",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* makeTempDir;
+          yield* writeTextFile(root, "target/preview.png", "physical");
+          yield* writeTextFile(root, "preview.png", "lexical");
+          yield* fs.makeDirectory(path.join(root, "target", "child"));
+          yield* fs.symlink(path.join(root, "target", "child"), path.join(root, "link"));
+          const physicalRoot = yield* Effect.promise(() => NodeFSP.realpath(root));
+
+          const result = yield* service.getMetadata({
+            paths: [`${root}/link/../preview.png`, path.join(root, "link")],
+            resolvePath: true,
+          });
+          expect(result.entries).toEqual([
+            {
+              kind: "file",
+              byteLength: 8,
+              resolvedPath: path.join(physicalRoot, "target", "preview.png"),
+              symbolicLink: false,
+            },
+            {
+              kind: "directory",
+              resolvedPath: path.join(physicalRoot, "target", "child"),
+              symbolicLink: true,
+            },
+          ]);
+        }),
+    );
+
     it.effect(
       "reports actual kinds for extensionless files, dotfiles, and dotted directories",
       () =>
@@ -234,12 +273,15 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           relativePath: "src/index.ts",
         });
 
-        expect(result).toEqual({
+        expect(result).toMatchObject({
           relativePath: "src/index.ts",
           contents: "export const answer = 42;\n",
           byteLength: 26,
           truncated: false,
         });
+        expect(result.resolvedPath).toBe(
+          yield* Effect.promise(() => NodeFSP.realpath(`${cwd}/src/index.ts`)),
+        );
 
         const bomContents = "\uFEFFexport const answer = 42;\n";
         yield* writeTextFile(cwd, "bom.ts", bomContents);
@@ -298,7 +340,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         yield* writeTextFile(cwd, "short.txt", contents);
         const target = yield* fs.realPath(`${cwd}/short.txt`);
         yield* injectShortReads(target);
-        expect(yield* files.readFile({ cwd, relativePath: "short.txt" })).toEqual({
+        expect(yield* files.readFile({ cwd, relativePath: "short.txt" })).toMatchObject({
           relativePath: "short.txt",
           contents,
           byteLength: Buffer.byteLength(contents),
@@ -334,7 +376,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           relativePath: absolutePath,
         });
 
-        expect(result).toEqual({
+        expect(result).toMatchObject({
           relativePath: absolutePath,
           contents: "# Report\n",
           byteLength: 9,
@@ -365,7 +407,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             .readFile({ cwd, relativePath })
             .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
 
-          expect(result).toEqual({
+          expect(result).toMatchObject({
             relativePath,
             contents: "# Notes\n",
             byteLength: 8,
@@ -528,6 +570,9 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           });
 
           expect(result.contents).toBe("beside the target\n");
+          expect(result.resolvedPath).toBe(
+            yield* Effect.promise(() => NodeFSP.realpath(path.join(root, "target/parent.md"))),
+          );
         }),
     );
 
@@ -967,4 +1012,430 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
       }),
     );
   });
+});
+
+it.layer(layerTest, { excludeTestServices: true })("workspace entry mutations", (it) => {
+  it.effect("creates, moves and removes entries without replacing existing paths", () =>
+    Effect.gen(function* () {
+      const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTempDir;
+      yield* files.mutateEntry({ cwd, operation: "createFile", relativePath: "one" });
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({ cwd, operation: "createFile", relativePath: "one" }),
+        ))._tag,
+      ).toBe("Failure");
+      yield* files.mutateEntry({ cwd, operation: "createDirectory", relativePath: "folder" });
+      yield* files.mutateEntry({
+        cwd,
+        operation: "move",
+        relativePath: "one",
+        destinationPath: "folder/one",
+      });
+      expect(yield* fs.exists(path.join(cwd, "folder/one"))).toBe(true);
+      yield* files.mutateEntry({ cwd, operation: "createDirectory", relativePath: "empty" });
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({
+            cwd,
+            operation: "move",
+            relativePath: "folder",
+            destinationPath: "empty",
+          }),
+        ))._tag,
+      ).toBe("Failure");
+      expect(yield* fs.exists(path.join(cwd, "folder/one"))).toBe(true);
+      yield* files.mutateEntry({
+        cwd,
+        operation: "move",
+        relativePath: "folder/one",
+        destinationPath: "folder/ONE",
+      });
+      expect(yield* fs.exists(path.join(cwd, "folder/ONE"))).toBe(true);
+      yield* fs.makeDirectory(path.join(cwd, "folder/.git"));
+      yield* files.mutateEntry({
+        cwd,
+        operation: "delete",
+        relativePath: "folder",
+        entryKind: "directory",
+      });
+      expect(yield* fs.exists(path.join(cwd, "folder"))).toBe(false);
+    }),
+  );
+  it.effect("refuses root, traversal, Git metadata and parents outside the workspace", () =>
+    Effect.gen(function* () {
+      const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTempDir;
+      const outside = yield* makeTempDir;
+      yield* fs.makeDirectory(path.join(cwd, ".git"));
+      yield* fs.makeDirectory(path.join(cwd, "bare/objects"), { recursive: true });
+      yield* fs.makeDirectory(path.join(cwd, "bare/refs"));
+      yield* fs.writeFileString(path.join(cwd, "bare/HEAD"), "ref: refs/heads/main\n");
+      if (symlinksSupported) yield* fs.symlink(outside, path.join(cwd, "link"));
+      for (const relativePath of [
+        ".",
+        "../escape",
+        ".git/config",
+        "bare/config",
+        ...(symlinksSupported ? ["link/file"] : []),
+      ]) {
+        expect(
+          (yield* Effect.exit(files.mutateEntry({ cwd, operation: "createFile", relativePath })))
+            ._tag,
+        ).toBe("Failure");
+      }
+    }),
+  );
+  it.effect("permits exactly one concurrent move to an absent directory", () =>
+    Effect.gen(function* () {
+      const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const cwd = yield* makeTempDir;
+      yield* files.mutateEntry({ cwd, operation: "createDirectory", relativePath: "first" });
+      yield* files.mutateEntry({ cwd, operation: "createDirectory", relativePath: "second" });
+      const results = yield* Effect.all(
+        [
+          Effect.exit(
+            files.mutateEntry({
+              cwd,
+              operation: "move",
+              relativePath: "first",
+              destinationPath: "target",
+            }),
+          ),
+          Effect.exit(
+            files.mutateEntry({
+              cwd,
+              operation: "move",
+              relativePath: "second",
+              destinationPath: "target",
+            }),
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(results.map((result) => result._tag).sort()).toEqual(["Failure", "Success"]);
+    }),
+  );
+  it.effect("moves and deletes a symlink itself without touching its target", () =>
+    Effect.gen(function* () {
+      if (!symlinksSupported) return;
+      const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTempDir;
+      const outside = yield* makeTempDir;
+      yield* fs.writeFileString(path.join(outside, "keep"), "safe");
+      yield* fs.symlink(outside, path.join(cwd, "link"));
+      yield* files.mutateEntry({
+        cwd,
+        operation: "move",
+        relativePath: "link",
+        destinationPath: "moved",
+      });
+      yield* files.mutateEntry({
+        cwd,
+        operation: "delete",
+        relativePath: "moved",
+        entryKind: "directory",
+      });
+      expect(yield* fs.readFileString(path.join(outside, "keep"))).toBe("safe");
+    }),
+  );
+  it.effect("protects server data and rejects changed entry kinds and bare repository roots", () =>
+    Effect.gen(function* () {
+      const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const cwd = path.dirname(config.stateDir);
+      const state = path.basename(config.stateDir);
+      yield* fs.makeDirectory(config.secretsDir, { recursive: true });
+      yield* fs.writeFileString(path.join(config.secretsDir, "key"), "secret");
+      yield* fs.writeFileString(path.join(config.stateDir, "statev2.sqlite"), "database");
+      const markerDirectory = workspaceUploadMarkerDirectory(config.attachmentsDir);
+      yield* fs.makeDirectory(markerDirectory, { recursive: true });
+      const markers = path.relative(cwd, markerDirectory);
+      for (const relativePath of [`${state}/secrets/key`, `${state}/statev2.sqlite`, state]) {
+        const entryKind = relativePath === state ? "directory" : "file";
+        expect(
+          (yield* Effect.exit(
+            files.mutateEntry({ cwd, operation: "delete", relativePath, entryKind }),
+          ))._tag,
+        ).toBe("Failure");
+        expect(
+          (yield* Effect.exit(
+            files.mutateEntry({
+              cwd,
+              operation: "move",
+              relativePath,
+              destinationPath: `${state}-moved`,
+            }),
+          ))._tag,
+        ).toBe("Failure");
+      }
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({
+            cwd,
+            operation: "delete",
+            relativePath: markers,
+            entryKind: "directory",
+          }),
+        ))._tag,
+      ).toBe("Failure");
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({ cwd, operation: "createFile", relativePath: `${markers}/fake` }),
+        ))._tag,
+      ).toBe("Failure");
+      expect(yield* fs.readFileString(path.join(config.secretsDir, "key"))).toBe("secret");
+      const workspace = yield* makeTempDir;
+      yield* fs.makeDirectory(path.join(workspace, "folder"));
+      yield* fs.writeFileString(path.join(workspace, "folder/item"), "keep");
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({
+            cwd: workspace,
+            operation: "delete",
+            relativePath: "folder",
+            entryKind: "file",
+          }),
+        ))._tag,
+      ).toBe("Failure");
+      expect(yield* fs.readFileString(path.join(workspace, "folder/item"))).toBe("keep");
+      yield* fs.makeDirectory(path.join(workspace, "bare/objects"), { recursive: true });
+      yield* fs.makeDirectory(path.join(workspace, "bare/refs"));
+      yield* fs.writeFileString(path.join(workspace, "bare/HEAD"), "ref: refs/heads/main\n");
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({
+            cwd: workspace,
+            operation: "delete",
+            relativePath: "bare",
+            entryKind: "directory",
+          }),
+        ))._tag,
+      ).toBe("Failure");
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({
+            cwd: workspace,
+            operation: "move",
+            relativePath: "bare",
+            destinationPath: "other",
+          }),
+        ))._tag,
+      ).toBe("Failure");
+      if (symlinksSupported) {
+        yield* fs.symlink(config.secretsDir, path.join(workspace, "secrets-link"));
+        yield* files.mutateEntry({
+          cwd: workspace,
+          operation: "delete",
+          relativePath: "secrets-link",
+          entryKind: "directory",
+        });
+        expect(yield* fs.readFileString(path.join(config.secretsDir, "key"))).toBe("secret");
+      }
+    }),
+  );
+  it.effect("checks the canonical final target against protected server paths", () =>
+    Effect.gen(function* () {
+      const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const cwd = yield* makeTempDir;
+      const target = path.join(cwd, "case-alias");
+      const protectedPath = path.join(config.stateDir, "statev2.sqlite");
+      yield* fs.writeFileString(target, "keep");
+      yield* fs.makeDirectory(config.stateDir, { recursive: true });
+      yield* fs.writeFileString(protectedPath, "database");
+      const native = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const [resolvedTarget, resolvedProtectedPath] = yield* Effect.promise(() =>
+        Promise.all([native.realpath(target), native.realpath(protectedPath)]),
+      );
+      const realpath = vi
+        .mocked(NodeFSP.realpath)
+        .mockImplementation(async (value) =>
+          value === resolvedTarget ? resolvedProtectedPath : native.realpath(value),
+        );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => realpath.mockImplementation(native.realpath)),
+      );
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({
+            cwd,
+            operation: "delete",
+            relativePath: "case-alias",
+            entryKind: "file",
+          }),
+        ))._tag,
+      ).toBe("Failure");
+      expect(yield* fs.readFileString(target)).toBe("keep");
+    }),
+  );
+  it.effect("protects directory aliases when realpath preserves their spelling", () =>
+    Effect.gen(function* () {
+      const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const cwd = path.dirname(config.stateDir);
+      const alias = path.join(cwd, "state-alias");
+      const secrets = path.join(alias, "secrets-alias");
+      yield* fs.makeDirectory(config.secretsDir, { recursive: true });
+      yield* fs.makeDirectory(secrets, { recursive: true });
+      yield* fs.writeFileString(path.join(secrets, "nested.txt"), "keep");
+      yield* fs.writeFileString(path.join(alias, "statev2.sqlite"), "keep");
+      const native = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const aliases = [
+        [alias, config.stateDir],
+        [secrets, config.secretsDir],
+      ] as const;
+      const identities = new Map(
+        yield* Effect.promise(() =>
+          Promise.all(
+            aliases.map(([from, to]) => Promise.all([native.realpath(from), native.realpath(to)])),
+          ),
+        ),
+      );
+      const lstat = vi
+        .spyOn(NodeFSP, "lstat")
+        .mockImplementation((value, options) =>
+          native.lstat(identities.get(String(value)) ?? value, options),
+        );
+      yield* Effect.addFinalizer(() => Effect.sync(() => lstat.mockRestore()));
+      for (const entry of [
+        { operation: "move", relativePath: "state-alias", destinationPath: "moved" },
+        { operation: "delete", relativePath: "state-alias/statev2.sqlite", entryKind: "file" },
+        {
+          operation: "delete",
+          relativePath: "state-alias/secrets-alias/nested.txt",
+          entryKind: "file",
+        },
+        { operation: "createFile", relativePath: "state-alias/secrets-alias/new.txt" },
+      ] as const) {
+        const error = yield* Effect.flip(files.mutateEntry({ cwd, ...entry }));
+        expect(error.message).toBe("The path contains protected server data.");
+      }
+      expect(yield* fs.readFileString(path.join(secrets, "nested.txt"))).toBe("keep");
+      expect(yield* fs.exists(path.join(secrets, "new.txt"))).toBe(false);
+    }),
+  );
+  it.effect("fails before committing an upload when sidecar removal fails", () =>
+    Effect.gen(function* () {
+      const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const cwd = yield* makeTempDir;
+      yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+      const id = createWorkspaceUploadId(".txt");
+      const pending = path.join(config.attachmentsDir, `${id}.txt`);
+      yield* fs.writeFileString(pending, "data");
+      const native = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const remove = vi.spyOn(NodeFSP, "rm").mockImplementation(async (value, options) => {
+        if (value === `${pending}.txt`) throw new Error("sidecar removal failed");
+        return native.rm(value, options);
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => remove.mockRestore()));
+      expect(
+        (yield* Effect.exit(
+          files.mutateEntry({
+            cwd,
+            operation: "importUpload",
+            relativePath: "file",
+            attachmentId: id,
+          }),
+        ))._tag,
+      ).toBe("Failure");
+      expect(yield* fs.exists(path.join(cwd, "file"))).toBe(false);
+      expect(yield* fs.readFileString(pending)).toBe("data");
+      remove.mockRestore();
+      yield* files.mutateEntry({
+        cwd,
+        operation: "importUpload",
+        relativePath: "file",
+        attachmentId: id,
+      });
+      expect(yield* fs.readFileString(path.join(cwd, "file"))).toBe("data");
+    }),
+  );
+  it.effect(
+    "imports only dedicated workspace uploads once and preserves an upload after destination collision",
+    () =>
+      Effect.gen(function* () {
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const cwd = yield* makeTempDir;
+        yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+        const id = createWorkspaceUploadId(".txt");
+        const pending = createPendingAttachmentId(".txt");
+        yield* fs.writeFileString(path.join(config.attachmentsDir, `${id}.txt`), "uploaded");
+        yield* fs.writeFileString(path.join(config.attachmentsDir, `${pending}.txt`), "chat");
+        yield* fs.writeFileString(path.join(cwd, "existing"), "existing");
+        expect(
+          (yield* Effect.exit(
+            files.mutateEntry({
+              cwd,
+              operation: "importUpload",
+              relativePath: "existing",
+              attachmentId: id,
+            }),
+          ))._tag,
+        ).toBe("Failure");
+        expect(
+          (yield* Effect.exit(
+            files.mutateEntry({
+              cwd,
+              operation: "importUpload",
+              relativePath: "chat",
+              attachmentId: pending,
+            }),
+          ))._tag,
+        ).toBe("Failure");
+        yield* files.mutateEntry({
+          cwd,
+          operation: "importUpload",
+          relativePath: "imported",
+          attachmentId: id,
+        });
+        expect(yield* fs.readFileString(path.join(cwd, "imported"))).toBe("uploaded");
+        expect(
+          (yield* Effect.exit(
+            files.mutateEntry({
+              cwd,
+              operation: "importUpload",
+              relativePath: "again",
+              attachmentId: id,
+            }),
+          ))._tag,
+        ).toBe("Failure");
+        const consumedName = createWorkspaceUploadId(".consumed");
+        yield* fs.writeFileString(
+          path.join(config.attachmentsDir, `${consumedName}.consumed`),
+          "data",
+        );
+        yield* files.mutateEntry({
+          cwd,
+          operation: "importUpload",
+          relativePath: "named.consumed",
+          attachmentId: consumedName,
+        });
+        expect(yield* fs.readFileString(path.join(cwd, "named.consumed"))).toBe("data");
+      }),
+  );
 });

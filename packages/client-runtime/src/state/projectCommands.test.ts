@@ -48,10 +48,12 @@ const PROJECT = {
 
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
+  const missingMetadataPaths = new Set<string>();
   const file = { byteLength: 5 };
   const readResponse = {
     wait: Effect.void as Effect.Effect<void, ProjectReadFileError>,
     missing: false,
+    contents: "old",
   };
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: new BearerConnectionTarget({
@@ -76,7 +78,12 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
                       truncated: false,
                       exists: false,
                     }
-                  : { relativePath: "foo", byteLength, contents: "old", truncated: false },
+                  : {
+                      relativePath: "foo",
+                      byteLength,
+                      contents: readResponse.contents,
+                      truncated: false,
+                    },
               );
             }),
           [WS_METHODS.projectsWriteFile]: () =>
@@ -84,12 +91,16 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
               file.byteLength = 10;
               return { relativePath: "foo" };
             }),
+          [WS_METHODS.projectsMutateEntry]: (input: {
+            relativePath: string;
+            destinationPath?: string;
+          }) => Effect.succeed({ relativePath: input.destinationPath ?? input.relativePath }),
           [WS_METHODS.filesystemGetMetadata]: (input: { paths: string[] }) =>
             Effect.sync(() => {
               metadataRequests.push(input.paths);
               return {
-                entries: input.paths.map(() =>
-                  readResponse.missing
+                entries: input.paths.map((path) =>
+                  readResponse.missing || missingMetadataPaths.has(path)
                     ? null
                     : { kind: "file" as const, byteLength: file.byteLength },
                 ),
@@ -143,10 +154,107 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const openScratch = Effect.exit(
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  return {
+    registry,
+    storedProject,
+    openScratch,
+    commands,
+    metadataRequests,
+    missingMetadataPaths,
+    readResponse,
+  };
 });
 
-describe("writeFile metadata", () => {
+describe("workspace file metadata", () => {
+  it.effect.each(["move", "delete"] as const)(
+    "refreshes retained descendants after a directory %s",
+    (operation) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const threadId = ThreadId.make("directory-metadata-thread");
+        const [source, destination, adjacent] = [
+          "/repo/docs/foo",
+          "/repo/archive/foo",
+          "/repo/docs-old/foo",
+        ] as const;
+        h.missingMetadataPaths.add(destination);
+        h.registry.mount(
+          h.commands.fileMetadataThread({ environmentId: ENVIRONMENT_ID, threadId }),
+        );
+        const atoms = [source, destination, adjacent].map((path) =>
+          h.commands.fileMetadata({ environmentId: ENVIRONMENT_ID, input: { path, threadId } }),
+        );
+        for (const atom of atoms) h.registry.mount(atom);
+        const read = () =>
+          Effect.forEach(
+            atoms,
+            (atom) => AtomRegistry.getResult(h.registry, atom, { suspendOnWaiting: true }),
+            { concurrency: "unbounded" },
+          );
+        expect((yield* read()).map((entry) => entry?.kind)).toEqual(["file", undefined, "file"]);
+        if (operation === "move") h.missingMetadataPaths.delete(destination);
+        h.missingMetadataPaths.add(source);
+        yield* h.commands.mutateEntry.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: {
+            cwd: "/repo",
+            relativePath: "docs",
+            ...(operation === "move"
+              ? { operation, destinationPath: "archive" }
+              : { operation, entryKind: "directory" }),
+          },
+        });
+        expect((yield* read()).map((entry) => entry?.kind)).toEqual([
+          undefined,
+          operation === "move" ? "file" : undefined,
+          "file",
+        ]);
+        expect(h.metadataRequests.flat().sort()).toEqual(
+          [
+            source,
+            source,
+            destination,
+            adjacent,
+            ...(operation === "move" ? [destination] : []),
+          ].sort(),
+        );
+      }),
+  );
+
+  it.effect("discards cached descendant contents and saved overlays when an entry is moved", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const target = { environmentId: ENVIRONMENT_ID, cwd: "/repo", relativePath: "docs/foo" };
+      const query = h.commands.readFile({
+        environmentId: target.environmentId,
+        input: { cwd: target.cwd, relativePath: target.relativePath },
+      });
+      const dispose = h.registry.mount(query);
+      const initial = yield* AtomRegistry.getResult(h.registry, query, { suspendOnWaiting: true });
+      dispose();
+      const overlay = h.commands.optimisticFile(target);
+      h.registry.mount(overlay);
+      h.registry.set(overlay, { saved: true, confirmingQuery: query, data: initial });
+      const nextRead = yield* Deferred.make<void>();
+      h.readResponse.wait = Deferred.await(nextRead);
+      h.readResponse.contents = "replacement";
+      yield* h.commands.mutateEntry.run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: {
+          cwd: "/repo",
+          relativePath: "docs",
+          operation: "move",
+          destinationPath: "archive",
+        },
+      });
+      expect(AsyncResult.value(h.registry.get(query))).toEqual(Option.none());
+      expect(h.registry.get(overlay)).toBeNull();
+      yield* Deferred.succeed(nextRead, undefined);
+      const read = yield* AtomRegistry.getResult(h.registry, query, { suspendOnWaiting: true });
+      expect(read.contents).toBe("replacement");
+    }),
+  );
+
   it.effect("retires a saved overlay after an equal read succeeds, preserving newer drafts", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness();

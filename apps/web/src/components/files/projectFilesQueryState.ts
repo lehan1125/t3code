@@ -19,6 +19,7 @@ import { useFilesystemReadAccess } from "~/state/filesystem";
 import { projectEnvironment } from "~/state/projects";
 import { useProjectPathSearch } from "~/state/queries";
 import { revisionedQuery } from "~/state/revisionedQuery";
+import { filePathAffectedByMutation } from "./filePath";
 
 const EMPTY_PROJECT_FILE_PATH = "";
 const EMPTY_PROJECT_ENTRIES_QUERY_ATOM = Atom.make(
@@ -37,10 +38,20 @@ export function optimisticFileAtom(
 
 // Dirty contents must survive a closed preview, including failed or unauthorized saves.
 const unsavedFileMounts = new Map<ReturnType<typeof optimisticFileAtom>, () => void>();
+const unsavedFileTargets = new Map<
+  ReturnType<typeof optimisticFileAtom>,
+  {
+    environmentId: EnvironmentId;
+    cwd: string;
+    relativePath: string;
+    resolvedPath?: string | undefined;
+  }
+>();
 
 function releaseUnsavedFile(atom: ReturnType<typeof optimisticFileAtom>): void {
   const unmount = unsavedFileMounts.get(atom);
   unsavedFileMounts.delete(atom);
+  unsavedFileTargets.delete(atom);
   unmount?.();
 }
 
@@ -88,11 +99,14 @@ export function setProjectFileQueryData(
   cwd: string,
   relativePath: string,
   contents: string,
+  resolvedPath?: string,
 ): void {
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const canonicalPath = resolvedPath ?? appAtomRegistry.get(atom)?.data.resolvedPath;
   if (!unsavedFileMounts.has(atom)) {
     unsavedFileMounts.set(atom, appAtomRegistry.mount(atom));
   }
+  unsavedFileTargets.set(atom, { environmentId, cwd, relativePath, resolvedPath: canonicalPath });
   appAtomRegistry.set(atom, {
     saved: false,
     data: {
@@ -100,8 +114,48 @@ export function setProjectFileQueryData(
       contents,
       byteLength: new TextEncoder().encode(contents).byteLength,
       truncated: false,
+      ...(canonicalPath !== undefined ? { resolvedPath: canonicalPath } : {}),
     },
   });
+}
+
+export function unsavedProjectFilePaths(
+  environmentId: EnvironmentId,
+  cwd: string,
+  paths: readonly string[],
+  resolvedPath?: string,
+): string[] {
+  return [...unsavedFileTargets.values()]
+    .filter(
+      (target) =>
+        target.environmentId === environmentId &&
+        filePathAffectedByMutation(
+          {
+            ...target,
+            resolvedPath:
+              getProjectFileResolvedPath(target.environmentId, target.cwd, target.relativePath) ??
+              target.resolvedPath,
+          },
+          { cwd, paths, resolvedPath },
+        ),
+    )
+    .map((target) => target.relativePath);
+}
+
+export function getProjectFileResolvedPath(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): string | undefined {
+  const optimisticAtom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const optimistic = appAtomRegistry.getNodes().has(optimisticAtom)
+    ? appAtomRegistry.get(optimisticAtom)?.data.resolvedPath
+    : undefined;
+  if (optimistic !== undefined) return optimistic;
+  const readAtom = getProjectFileQueryAtom(environmentId, cwd, relativePath);
+  if (!appAtomRegistry.getNodes().has(readAtom)) return undefined;
+  const result = appAtomRegistry.get(readAtom);
+  return Option.getOrUndefined(AsyncResult.value(result))?.resolvedPath;
 }
 
 export function getOptimisticProjectFileQueryData(

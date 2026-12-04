@@ -20,11 +20,14 @@ vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) 
 vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
   useThreadActionMenu: () => ({ openMenu, closeMenu: () => {}, readMenu: () => null }),
 }));
+vi.mock(import("./ServerStatus"), () => ({
+  ServerStatus: () => <span>Server status mounted</span>,
+}));
 
 import { render, stubGlobal } from "../../../test/render";
 import { ChatHeader } from "./ChatHeader";
 
-function header(title: string) {
+function header(title: string, serverStatusVisible = false) {
   return (
     <>
       <ChatHeader
@@ -36,12 +39,30 @@ function header(title: string) {
         parentThreadLink={null}
         onOpenThread={() => {}}
         rightPanelOpen={false}
+        serverStatusVisible={serverStatusVisible}
+        modelUsage={{
+          providerInstanceId: null,
+          model: null,
+          providers: [],
+          sources: [],
+          contextWindow: null,
+        }}
         onNewThreadInProject={() => {}}
       />
       <div tabIndex={0}>Outside rename</div>
     </>
   );
 }
+
+it("mounts server status only while its chat header and environment are available", async () => {
+  await using screen = await render(header("New thread", false));
+  await expect.element(screen.getByText("Server status mounted")).not.toBeInTheDocument();
+  await screen.rerender(header("New thread", true));
+  await expect.element(screen.getByText("Server status mounted")).toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Model usage" })).toBeInTheDocument();
+  await screen.rerender(header("New thread", false));
+  await expect.element(screen.getByText("Server status mounted")).not.toBeInTheDocument();
+});
 
 it.each(["blur", "Enter"] as const)(
   "preserves a concurrent title update when an untouched rename ends with %s",

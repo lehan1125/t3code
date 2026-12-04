@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { base64UrlEncode } from "../auth/utils.ts";
 import * as ServerConfig from "../config.ts";
+import { workspaceUploadMarkerPath } from "../attachmentStore.ts";
 import {
   claimPendingAttachments,
   releaseClaimedAttachments,
@@ -47,6 +48,7 @@ const uploadInput = {
   mimeType: "image/png",
   sizeBytes: 6,
 } as const;
+const isChatAttachmentId = Schema.is(ChatAttachmentId);
 
 const LegacyAttachmentUploadClaims = Schema.Struct({
   version: Schema.Literal(1),
@@ -62,6 +64,30 @@ const encodeLegacyAttachmentUploadClaims = Schema.encodeEffect(
 );
 
 describe("AttachmentUpload", () => {
+  it.effect("rejects a workspace upload after consumption and as a chat attachment", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const issued = yield* issueAttachmentUploadUrl({
+        type: "file",
+        purpose: "workspace",
+        name: "file.txt",
+        mimeType: "text/plain",
+        sizeBytes: 3,
+      });
+      const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
+      const claims = yield* validateAttachmentUploadToken(token);
+      if (!claims) throw new Error("Expected valid upload claims.");
+      expect(yield* storeAttachmentUpload(claims, new Uint8Array([1, 2, 3]))).toEqual({ ok: true });
+      expect(isChatAttachmentId(issued.attachmentId)).toBe(false);
+      const marker = workspaceUploadMarkerPath(config.attachmentsDir, issued.attachmentId);
+      NodeFS.mkdirSync(NodePath.dirname(marker), { recursive: true });
+      NodeFS.writeFileSync(marker, "");
+      expect(yield* storeAttachmentUpload(claims, new Uint8Array([1, 2, 3]))).toMatchObject({
+        ok: false,
+        status: 409,
+      });
+    }).pipe(Effect.provide(layerTest)),
+  );
   it.effect.each([false, true])(
     "persists and replays immutable uploads (hard links unsupported: %s)",
     (unsupported) =>

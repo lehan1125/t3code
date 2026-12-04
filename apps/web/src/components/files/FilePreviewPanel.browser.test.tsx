@@ -3,9 +3,10 @@ import { EnvironmentId, ThreadId, type ProjectReadFileResult } from "@t3tools/co
 import { AsyncResult } from "effect/reactivity";
 import { StrictMode, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { cdp, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 import appCss from "~/index.css?inline";
+import { ToastProvider, toastManager } from "~/components/ui/toast";
 import { isMacPlatform } from "~/lib/utils";
 import {
   createWorkspaceFocusController,
@@ -19,7 +20,7 @@ const state = vi.hoisted(() => ({
   writeFile: vi.fn(),
   assetUrl: { _tag: "Loading" } as import("~/assets/assetUrls").AssetUrlState,
   assetResources: [] as Array<import("@t3tools/contracts").AssetResource>,
-  mintUrl: vi.fn<() => Promise<string | null>>(),
+  mintUrl: vi.fn<(signal?: AbortSignal) => Promise<string | null>>(),
   browserAssetMints: 0,
   openedBrowserUrls: [] as string[],
 }));
@@ -745,3 +746,35 @@ describe("rendered Markdown relative images", () => {
     );
   });
 });
+
+it.each([false, true])(
+  "cancels the header download while resolving a file URL (large: %s)",
+  async (truncated) => {
+    using _setup = setup();
+    const mint = Promise.withResolvers<string>();
+    state.mintUrl.mockReturnValue(mint.promise);
+    await using screen = await render(<ToastProvider>{markdownPreview(truncated)}</ToastProvider>);
+    const originalFetch = globalThis.fetch;
+    const fetchFile = vi.fn<typeof fetch>().mockResolvedValue(new Response("file body"));
+    using _fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((url, options) =>
+        url === "/assets/tasks.md" ? fetchFile(url, options) : originalFetch(url, options),
+      );
+    await screen.getByRole("button", { name: "Save file", exact: true }).click();
+
+    await expect.element(page.getByText("Preparing download… tasks.md")).toBeVisible();
+    const signal = state.mintUrl.mock.calls[0]?.[0];
+    expect(signal).toBeInstanceOf(AbortSignal);
+    const cancel = page.getByRole("button", { name: "Cancel", exact: true });
+    await cancel.click();
+    await expect.element(page.getByText("Download canceled")).toBeVisible();
+    expect(signal?.aborted).toBe(true);
+    mint.resolve("/assets/tasks.md");
+    await expect
+      .element(screen.getByRole("button", { name: "Save file", exact: true }))
+      .toBeEnabled();
+    expect(fetchFile).not.toHaveBeenCalled();
+    toastManager.close();
+  },
+);

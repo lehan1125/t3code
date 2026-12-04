@@ -1,7 +1,7 @@
 import { render, fakeTimers } from "../../../test/render";
 import { type AuthSessionState, EnvironmentId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { StrictMode } from "react";
+import { StrictMode, useRef } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const { runAtomCommand, getUnsavedFile } = vi.hoisted(() => ({
@@ -28,9 +28,14 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
   ...(await original()),
   confirmProjectFileQueryData: () => true,
   getUnsavedProjectFileQueryData: getUnsavedFile,
+  getProjectFileResolvedPath: () => undefined,
 }));
 
-import { changeFileSaveSession, useFileSaveSession } from "./fileSaveSessions";
+import {
+  changeFileSaveSession,
+  lockFileSaveSessions,
+  useFileSaveSession,
+} from "./fileSaveSessions";
 
 const target = {
   environmentId: EnvironmentId.make("file-save-sessions-browser"),
@@ -50,7 +55,37 @@ function MarkdownSurface() {
   return <div>markdown</div>;
 }
 
+function AliasEditorSurface() {
+  const ref = useRef<HTMLDivElement>(null);
+  useFileSaveSession(
+    { ...target, relativePath: "alias/file.txt", resolvedPath: "/workspace/folder/file.txt" },
+    onPendingChange,
+    ref,
+  );
+  return (
+    <div ref={ref} data-testid="alias-editor">
+      editor
+    </div>
+  );
+}
+
 describe("file save sessions in React", () => {
+  it("locks a canonical alias while the underlying directory is moved", async () => {
+    getUnsavedFile.mockReset().mockReturnValue(null);
+    await using screen = await render(<AliasEditorSurface />, { router: false }); // no routes involved; the surface is a bare effect host
+    const editor = screen.container.querySelector<HTMLElement>('[data-testid="alias-editor"]')!;
+    expect(editor.inert).toBe(false);
+    const unlock = lockFileSaveSessions(
+      target.environmentId,
+      target.cwd,
+      ["folder"],
+      "/workspace/folder",
+    );
+    expect(editor.inert).toBe(true);
+    unlock();
+    expect(editor.inert).toBe(false);
+  });
+
   it("writes a pending draft once when the file switches surfaces under StrictMode", async () => {
     let finishWrite = () => {};
     runAtomCommand.mockReset().mockImplementation(

@@ -4,6 +4,9 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
+import { AuthFilesystemWriteScope, AuthOrchestrationOperateScope } from "./auth.ts";
+import { clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
+import { WS_METHODS } from "./rpc.ts";
 
 import {
   ProjectFaviconPath,
@@ -27,6 +30,23 @@ const decodeProjectUpdatePayload = Schema.decodeUnknownSync(ProjectUpdatePayload
 const decodeProjectMutation = Schema.decodeUnknownSync(ProjectMutation);
 
 describe("project RPC errors", () => {
+  it("requires both filesystem and orchestration permission to import uploads", () => {
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.projectsMutateEntry, {
+        cwd: "/workspace",
+        relativePath: "file",
+        operation: "createFile",
+      }),
+    ).toEqual([AuthFilesystemWriteScope]);
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.projectsMutateEntry, {
+        cwd: "/workspace",
+        relativePath: "file",
+        operation: "importUpload",
+        attachmentId: "workspaceupload-id",
+      }),
+    ).toEqual([AuthFilesystemWriteScope, AuthOrchestrationOperateScope]);
+  });
   it("keeps whitespace in file paths across the wire", () => {
     const roundTrip = <S extends Schema.Codec<unknown, unknown>>(schema: S, value: S["Type"]) =>
       Schema.decodeUnknownSync(schema)(Schema.encodeSync(schema)(value));

@@ -12,6 +12,7 @@ import {
   displayLimitWindows,
   hubRoutes,
   instanceHubs,
+  usageWindowMatchesModel,
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
 import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
@@ -40,9 +41,14 @@ export function resolveThreadDetailsLimits(
     provider.usageLimits;
   if (!own) return null;
   const hubs = instanceHubs(provider, sources);
-  if (limitsNotice(own) === null || hubs.length === 0) return { kind: "instance", limits: own };
+  const limits =
+    model === null
+      ? own
+      : { ...own, windows: own.windows.filter((window) => usageWindowMatchesModel(window, model)) };
+  const ownLimits: ThreadDetailsLimits = { kind: "instance", limits };
+  if (limitsNotice(own) === null || hubs.length === 0) return ownLimits;
   // An instance sent to a hub reads no limits of its own; its hub pools the accounts it spends.
-  return hubPool(provider.driver, model, providers, hubs, now) ?? { kind: "instance", limits: own };
+  return hubPool(provider.driver, model, providers, hubs, now) ?? ownLimits;
 }
 
 export function resolveThreadHttpQuotas(
@@ -57,6 +63,7 @@ export function resolveThreadHttpQuotas(
             ? account.windows.map((window) => ({
                 key: JSON.stringify([source.id, account.id, window.id]),
                 accountLabel: account.label,
+                checkedAt: source.checkedAt,
                 window,
               }))
             : [],
@@ -117,4 +124,12 @@ export function poolSources(window: LimitPoolWindow) {
   );
   const signedIn = window.members.some(({ account }) => account.environments.length > 0);
   return { hubs: [...new Set(hubs)], signedIn };
+}
+
+export function limitTone(left: number): "error" | "warning" | null {
+  const CRITICAL_REMAINING_PERCENT = 10;
+  const LOW_REMAINING_PERCENT = 20;
+  if (left <= CRITICAL_REMAINING_PERCENT) return "error";
+  if (left <= LOW_REMAINING_PERCENT) return "warning";
+  return null;
 }

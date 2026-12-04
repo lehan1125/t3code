@@ -317,6 +317,7 @@ export const layerBrowserApiCors = Layer.unwrap(
     const wildcardCors = HttpMiddleware.cors({
       allowedMethods: browserApiCorsAllowedMethods,
       allowedHeaders: browserApiCorsAllowedHeaders,
+      exposedHeaders: ["Content-Encoding"],
       maxAge: 600,
     });
     const devCors = devOrigin
@@ -325,6 +326,7 @@ export const layerBrowserApiCors = Layer.unwrap(
           credentials: true,
           allowedMethods: browserApiCorsAllowedMethods,
           allowedHeaders: browserApiCorsAllowedHeaders,
+          exposedHeaders: ["Content-Encoding"],
           maxAge: 600,
         })
       : undefined;

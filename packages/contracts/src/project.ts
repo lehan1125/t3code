@@ -486,6 +486,7 @@ export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 
 export const ProjectReadFileResult = Schema.Struct({
   relativePath: Schema.NonEmptyString,
+  resolvedPath: Schema.optional(Schema.NonEmptyString),
   contents: Schema.String,
   byteLength: NonNegativeInt,
   truncated: Schema.Boolean,
@@ -562,6 +563,39 @@ export const ProjectWriteFileResult = Schema.Struct({
   relativePath: Schema.NonEmptyString,
 });
 export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
+
+const ProjectEntryPath = Schema.NonEmptyString.check(
+  Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH),
+);
+const entryMutationFields = { cwd: TrimmedNonEmptyString, relativePath: ProjectEntryPath };
+export const ProjectMutateEntryInput = Schema.Union([
+  Schema.Struct({
+    ...entryMutationFields,
+    operation: Schema.Literals(["createFile", "createDirectory"]),
+  }),
+  Schema.Struct({
+    ...entryMutationFields,
+    operation: Schema.Literal("delete"),
+    entryKind: ProjectEntryKind,
+  }),
+  Schema.Struct({
+    ...entryMutationFields,
+    operation: Schema.Literal("move"),
+    destinationPath: ProjectEntryPath,
+  }),
+  Schema.Struct({
+    ...entryMutationFields,
+    operation: Schema.Literal("importUpload"),
+    attachmentId: TrimmedNonEmptyString,
+  }),
+]);
+export type ProjectMutateEntryInput = typeof ProjectMutateEntryInput.Type;
+export const ProjectMutateEntryResult = Schema.Struct({ relativePath: ProjectEntryPath });
+export type ProjectMutateEntryResult = typeof ProjectMutateEntryResult.Type;
+export class ProjectMutateEntryError extends Schema.TaggedError<ProjectMutateEntryError>()(
+  "ProjectMutateEntryError",
+  { message: Schema.String, cause: Schema.optional(Schema.Defect()) },
+) {}
 
 export const ProjectEnsureScratchResult = Schema.Struct({
   projectId: ProjectId,

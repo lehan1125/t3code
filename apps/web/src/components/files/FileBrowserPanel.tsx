@@ -6,14 +6,25 @@ import type {
   ContextMenuItem as TreeContextMenuItem,
   ContextMenuOpenContext as TreeContextMenuOpenContext,
 } from "@pierre/trees";
-import type { ContextMenuSource, EnvironmentId, ProjectEntry } from "@t3tools/contracts";
+import type {
+  ContextMenuSource,
+  EnvironmentId,
+  ProjectEntry,
+  ScopedThreadRef,
+} from "@t3tools/contracts";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
 import { T, useGT, useMessages } from "gt-react";
-import { ChevronsDownUpIcon, ChevronsUpDownIcon } from "lucide-react";
+import {
+  ChevronsDownUpIcon,
+  ChevronsUpDownIcon,
+  FilePlusIcon,
+  FolderPlusIcon,
+  UploadIcon,
+} from "lucide-react";
 import { type Ref, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
@@ -50,6 +61,8 @@ import { useProjectPathSearch } from "~/state/queries";
 import { isMacPlatform } from "~/lib/utils";
 import { type PreviewAction, subscribePreviewAction } from "../preview/previewActionBus";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { splitTransferredFiles } from "../chat/workspaceFileDrop";
+import { useFileEntryActions } from "./FileEntryActions";
 
 interface FileBrowserPanelProps {
   environmentId: EnvironmentId;
@@ -64,6 +77,13 @@ interface FileBrowserPanelProps {
   onRefreshSelectedFile?: () => void;
   workspaceMutationId: string | null;
   answersPanelFind?: boolean;
+  threadRef?: ScopedThreadRef;
+  draft?: boolean;
+  onEntryMutation?: (
+    mutation:
+      | { operation: "delete"; relativePath: string; resolvedPath?: string }
+      | { operation: "move"; relativePath: string; destinationPath: string; resolvedPath?: string },
+  ) => void;
 }
 
 function treePath(entry: ProjectEntry): string {
@@ -178,6 +198,9 @@ export default function FileBrowserPanel({
   workspaceMutationId,
   hostFolder = false,
   answersPanelFind = false,
+  threadRef,
+  draft,
+  onEntryMutation,
 }: FileBrowserPanelProps) {
   const panelPath = (relativePath: string) =>
     hostFolder ? joinHostPath(cwd, relativePath) : relativePath;
@@ -206,6 +229,22 @@ export default function FileBrowserPanel({
   );
   const { entries, entryKinds, treePaths, directoryPaths, expandableDirectoryPaths } =
     buildTreeEntries(directoryEntries, pathSearch.entries, pathSearch.isPending, query);
+  const resetTreeRef = useRef<() => void>(() => {});
+  const startRenameRef = useRef<(path: string) => void>(() => {});
+  const actions = useFileEntryActions({
+    environmentId,
+    cwd,
+    hostFolder,
+    threadRef,
+    draft,
+    onEntryMutation,
+    refresh: () => {
+      refresh();
+      for (const path of expandedPathsRef.current) void load(path.replace(/\/$/, ""), true);
+      resetTreeRef.current();
+      if (query.trim()) pathSearch.refresh();
+    },
+  });
   const entryKindsRef = useRef(entryKinds);
   const previousTreePathsRef = useRef<readonly string[] | null>(null);
   const syncingSelectionRef = useRef(false);
@@ -222,6 +261,26 @@ export default function FileBrowserPanel({
     at: number;
     source: ContextMenuSource;
   } | null>(null);
+  const dropRowRef = useRef<HTMLElement | null>(null);
+  const clearDropRow = () => {
+    if (dropRowRef.current) dropRowRef.current.style.outline = "";
+    dropRowRef.current = null;
+  };
+  const dropDirectory = (event: React.DragEvent) => {
+    const row = event.nativeEvent
+      .composedPath()
+      .find(
+        (node): node is HTMLElement =>
+          node instanceof HTMLElement && node.hasAttribute("data-item-path"),
+      );
+    const path = row?.getAttribute("data-item-path") ?? "";
+    return {
+      row: row ?? null,
+      directory: path.endsWith("/")
+        ? path.replace(/\/$/, "")
+        : path.slice(0, Math.max(0, path.lastIndexOf("/"))),
+    };
+  };
 
   const showEntryContextMenu = useStableCallback(
     (item: TreeContextMenuItem, context: TreeContextMenuOpenContext) => {
@@ -253,11 +312,54 @@ export default function FileBrowserPanel({
             ...fileMenuItems,
             { id: "copy-mention", label: gt("Copy mention") },
             { id: "add-to-chat", label: gt("Add to chat") },
+            ...(item.kind === "file" ? [{ id: "download", label: gt("Download") }] : []),
+            ...(actions.enabled
+              ? [
+                  { id: "new-file", label: gt("New file") },
+                  { id: "new-folder", label: gt("New folder") },
+                  { id: "rename", label: gt("Rename") },
+                  { id: "move", label: gt("Move to folder") },
+                  { id: "delete", label: gt("Delete") },
+                  ...(actions.canUpload ? [{ id: "upload", label: gt("Upload here") }] : []),
+                ]
+              : []),
           ],
           position,
           pointerIsFresh ? pointer.source : undefined,
         );
         if (clicked === null) return;
+        const directory =
+          item.kind === "directory"
+            ? relativePath
+            : relativePath.slice(0, Math.max(0, relativePath.lastIndexOf("/")));
+        if (clicked === "download") {
+          await actions.download(relativePath);
+          return;
+        }
+        if (clicked === "new-file") {
+          actions.openCreate("createFile", directory);
+          return;
+        }
+        if (clicked === "new-folder") {
+          actions.openCreate("createDirectory", directory);
+          return;
+        }
+        if (clicked === "rename") {
+          startRenameRef.current(item.path);
+          return;
+        }
+        if (clicked === "move") {
+          actions.openMove(relativePath);
+          return;
+        }
+        if (clicked === "delete") {
+          actions.openDelete(relativePath, item.kind === "directory");
+          return;
+        }
+        if (clicked === "upload") {
+          actions.chooseUpload(directory);
+          return;
+        }
         // Open-with submenu ids are absent from the top-level item list.
         const isFileMenuAction =
           fileMenuItems.some((entry) => entry.id === clicked) || clicked.startsWith("editor:");
@@ -307,6 +409,52 @@ export default function FileBrowserPanel({
   const dragMention = createFileTreeDragMentionController(
     hostFolder ? { mentionPath: (path: string) => joinHostPath(cwd, path) } : {},
   );
+  const canMutate = useStableCallback(() => actions.enabled);
+  const showTreeError = useStableCallback((error: string) => actions.showError(error));
+  const moveTreeEntries = useStableCallback(
+    (draggedPaths: readonly string[], targetDirectory: string | null) => {
+      const directory = (targetDirectory ?? "").replace(/\/$/, "");
+      const paths = draggedPaths
+        .map((path) => path.replace(/\/$/, ""))
+        .filter(
+          (path, index, all) =>
+            !all.some((other, otherIndex) => otherIndex !== index && path.startsWith(`${other}/`)),
+        );
+      void (async () => {
+        const results: string[] = [];
+        let failed = false;
+        for (const relativePath of paths) {
+          const name = relativePath.split("/").at(-1)!;
+          const destinationPath = directory ? `${directory}/${name}` : name;
+          const moved = await actions.perform({
+            cwd,
+            operation: "move",
+            relativePath,
+            destinationPath,
+          });
+          failed = failed || !moved;
+          results.push(
+            moved
+              ? gt("Moved {path}", { path: relativePath })
+              : gt("Failed to move {path}", { path: relativePath }),
+          );
+        }
+        toastManager.add({
+          type: failed ? "error" : "success",
+          title: gt("Move completed"),
+          description: results.join("\n"),
+        });
+      })();
+    },
+  );
+  const renameTreeEntry = useStableCallback((sourcePath: string, destinationPath: string) => {
+    void actions.perform({
+      cwd,
+      operation: "move",
+      relativePath: sourcePath.replace(/\/$/, ""),
+      destinationPath: destinationPath.replace(/\/$/, ""),
+    });
+  });
   const { model } = useFileTree({
     composition: {
       contextMenu: {
@@ -316,7 +464,17 @@ export default function FileBrowserPanel({
         },
       },
     },
-    dragAndDrop: { canDrop: () => false },
+    dragAndDrop: {
+      canDrop: canMutate,
+      onDropError: showTreeError,
+      onDropComplete: ({ draggedPaths, target }) =>
+        moveTreeEntries(draggedPaths, target.directoryPath),
+    },
+    renaming: {
+      canRename: canMutate,
+      onError: showTreeError,
+      onRename: ({ sourcePath, destinationPath }) => renameTreeEntry(sourcePath, destinationPath),
+    },
     density: "compact",
     fileTreeSearchMode: "hide-non-matches",
     flattenEmptyDirectories: true,
@@ -389,6 +547,14 @@ export default function FileBrowserPanel({
     return subscribePreviewAction(onPanelAction);
   }, [answersPanelFind]);
   const expandedPathsRef = useRef(new Set<string>());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the mutation callback resets the imperative tree after an optimistic rename or move.
+  useEffect(() => {
+    resetTreeRef.current = () =>
+      model.resetPaths(treePaths, { initialExpandedPaths: [...expandedPathsRef.current] });
+    startRenameRef.current = (path) => {
+      model.startRenaming(path);
+    };
+  }, [model, treePaths]);
   const expansionRoot = `${environmentId}:${cwd}`;
   // Folders expanded when the panel last unmounted; each reopens once lazy loading lists it.
   const [pendingExpandedPaths] = useState(() => new Set(readExpandedDirectories(expansionRoot)));
@@ -628,11 +794,60 @@ export default function FileBrowserPanel({
       // Capture dragstart before the tree selects the row so selection sees the drag flag.
       onDragStartCapture={(event) => dragMention.handleDragStart(event.nativeEvent)}
       onDragEnd={() => dragMention.handleDragEnd((path) => model.getItem(path)?.deselect())}
+      onDragOverCapture={(event) => {
+        if (!actions.canUpload || !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "copy";
+        const { row } = dropDirectory(event);
+        if (row !== dropRowRef.current) {
+          clearDropRow();
+          dropRowRef.current = row;
+          if (row) row.style.outline = "2px solid var(--ring)";
+        }
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) clearDropRow();
+      }}
+      onDropCapture={(event) => {
+        if (!actions.canUpload || !event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        clearDropRow();
+        const { files, folders } = splitTransferredFiles(event.dataTransfer);
+        if (folders.length)
+          toastManager.add({ type: "error", title: gt("Folders cannot be uploaded.") });
+        if (files.length) void actions.uploadFiles(dropDirectory(event).directory, files);
+      }}
       onWheel={stopFollowingReveal}
       onPointerDown={stopFollowingReveal}
       onTouchStart={stopFollowingReveal}
       onKeyDown={(event) => {
         stopFollowingReveal();
+        const eventPath = event.nativeEvent.composedPath();
+        const target = eventPath[0];
+        if (
+          actions.enabled &&
+          !(target instanceof HTMLInputElement) &&
+          !(target instanceof HTMLTextAreaElement)
+        ) {
+          const focusedRow = eventPath.find(
+            (node): node is HTMLElement =>
+              node instanceof HTMLElement && node.hasAttribute("data-item-path"),
+          );
+          const path =
+            focusedRow?.getAttribute("data-item-path") ?? model.getSelectedPaths().at(-1);
+          if (
+            path &&
+            (event.key === "Delete" ||
+              (isMacPlatform(navigator.platform) && event.metaKey && event.key === "Backspace"))
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            actions.openDelete(path.replace(/\/$/, ""), path.endsWith("/"));
+            return;
+          }
+        }
         const isModPressed = isMacPlatform(navigator.platform) ? event.metaKey : event.ctrlKey;
         if (!isModPressed || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f")
           return;
@@ -645,6 +860,54 @@ export default function FileBrowserPanel({
         data-surface-subheader
       >
         <RefreshFilesButton isPending={isPending} onRefresh={handleRefresh} />
+        {actions.enabled ? (
+          <>
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={gt("New file")}
+                  onClick={() => actions.openCreate("createFile", "")}
+                />
+              }
+              label={gt("New file")}
+            >
+              <FilePlusIcon />
+            </SharedTooltipTrigger>
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={gt("New folder")}
+                  onClick={() => actions.openCreate("createDirectory", "")}
+                />
+              }
+              label={gt("New folder")}
+            >
+              <FolderPlusIcon />
+            </SharedTooltipTrigger>
+            {actions.canUpload ? (
+              <SharedTooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={gt("Upload files")}
+                    onClick={() => actions.chooseUpload("")}
+                  />
+                }
+                label={gt("Upload files")}
+              >
+                <UploadIcon />
+              </SharedTooltipTrigger>
+            ) : null}
+          </>
+        ) : null}
         <FileSearchField
           ref={searchInputRef}
           name="project-files-search"
@@ -749,6 +1012,7 @@ export default function FileBrowserPanel({
           onPointerOver={titleClippedPierreTreeRow}
         />
       )}
+      {actions.controls}
     </div>
   );
 }

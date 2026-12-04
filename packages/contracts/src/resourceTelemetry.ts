@@ -12,6 +12,11 @@ export const HostResourcesSnapshot = Schema.Struct({
   cpuCount: NonNegativeInt,
   availableMemoryBytes: NonNegativeInt,
   totalMemoryBytes: NonNegativeInt,
+  loadAverage: Schema.optionalKey(Schema.Tuple([Schema.Number, Schema.Number, Schema.Number])),
+  uptimeSeconds: Schema.optionalKey(NonNegativeInt),
+  disk: Schema.optionalKey(
+    Schema.Struct({ totalBytes: NonNegativeInt, availableBytes: NonNegativeInt }),
+  ),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 

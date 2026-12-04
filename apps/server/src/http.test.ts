@@ -212,6 +212,7 @@ describe("browser API CORS", () => {
       expect(originless.headers.get("access-control-allow-origin")).toBe("*");
       expect(originless.headers.get("access-control-allow-credentials")).toBeNull();
       expect(originless.headers.get("vary")).toBe("Accept-Encoding, Origin");
+      expect(originless.headers.get("access-control-expose-headers")).toBe("Content-Encoding");
 
       const originlessPreflight = await handler(
         new Request("https://dev.example/api/environment", { method: "OPTIONS" }),
@@ -228,6 +229,7 @@ describe("browser API CORS", () => {
       );
       expect(allowed.headers.get("access-control-allow-origin")).toBe("http://127.0.0.1:5733");
       expect(allowed.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(allowed.headers.get("access-control-expose-headers")).toBe("Content-Encoding");
 
       const disallowed = await handler(
         new Request("https://dev.example/api/environment", {

@@ -1,4 +1,4 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
@@ -41,6 +41,72 @@ async function reloadRightPanelStore() {
 }
 
 describe("rightPanelStore", () => {
+  it("retargets and closes affected file tabs while keeping other workspaces intact", () => {
+    const store = useRightPanelStore.getState();
+    const unrelated = scopeThreadRef(refA.environmentId, ThreadId.make("other-workspace"));
+    store.openFile(refA, "src/main.ts", 7);
+    store.openFile(refB, "/repo/src/another.ts");
+    store.openFile(unrelated, "src/main.ts");
+    const workspace = {
+      cwd: "/repo",
+      threadCwds: new Map([
+        [scopedThreadKey(refA), "/repo"],
+        [scopedThreadKey(refB), "/repo"],
+        [scopedThreadKey(unrelated), "/unrelated"],
+      ]),
+    };
+    store.applyFileEntryMutation({
+      ...workspace,
+      mutation: { operation: "move", relativePath: "src", destinationPath: "lib" },
+    });
+    const active = (ref: typeof refA) =>
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, ref);
+    expect(active(refA)).toMatchObject({ relativePath: "lib/main.ts", revealLine: 7 });
+    expect(active(refB)).toMatchObject({ relativePath: "/repo/lib/another.ts" });
+    expect(active(unrelated)).toMatchObject({ relativePath: "src/main.ts" });
+    store.applyFileEntryMutation({
+      ...workspace,
+      mutation: { operation: "delete", relativePath: "lib" },
+    });
+    expect(active(refA)?.id).toBe("files");
+    expect(active(refB)?.id).toBe("files");
+    expect(useClosedViewStore.getState().entries).toEqual([]);
+  });
+
+  it("retargets a tab opened through a directory symlink", () => {
+    const store = useRightPanelStore.getState();
+    store.openFile(refA, "alias/nested/main.ts", 7);
+    store.openFile(refB, "nested/main.ts");
+    store.applyFileEntryMutation({
+      cwd: "/repo",
+      threadCwds: new Map([
+        [scopedThreadKey(refA), "/repo"],
+        [scopedThreadKey(refB), "/linked-workspace"],
+      ]),
+      mutation: {
+        operation: "move",
+        relativePath: "src",
+        destinationPath: "lib",
+        resolvedPath: "/repo/src",
+      },
+      resolveTabPath: (cwd, path) =>
+        `${cwd}/${path}` === "/repo/alias/nested/main.ts" || cwd === "/linked-workspace"
+          ? "/repo/src/nested/main.ts"
+          : undefined,
+    });
+    expect(
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA),
+    ).toMatchObject({
+      relativePath: "lib/nested/main.ts",
+      revealLine: 7,
+    });
+    expect(
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refB),
+    ).toMatchObject({
+      relativePath: "/repo/lib/nested/main.ts",
+    });
+  });
+
   it("opens a hosted side chat's panel actions in its parent's panel until unhosted", () => {
     const store = useRightPanelStore.getState();
     const unhost = hostRightPanel(refB, refA);

@@ -1,6 +1,7 @@
 import { msg } from "gt-react";
 
 import { m } from "~/i18n/messages";
+import { downloadWithProgress } from "~/lib/downloadWithProgress";
 
 /** Resolves web references without inheriting the desktop renderer's custom app scheme. */
 export function resolveProtocolRelativeMediaUrl(src: string): string {
@@ -44,13 +45,15 @@ function readDataUrlBlob(src: string): Blob {
   }
 }
 
-async function fetchMediaBlob(src: string): Promise<Blob> {
-  const response = await fetch(src).catch(() => null);
-  if (response?.ok) return response.blob();
+async function fetchMediaContent(src: string, signal?: AbortSignal): Promise<Response | Blob> {
+  const response = await (signal ? fetch(src, { signal }) : fetch(src)).catch(() => null);
+  signal?.throwIfAborted();
+  if (response?.ok) return response;
   // An <img> can show media that fetch() may not read (CORS, CSP, cookies); desktop reads it natively.
   const desktop = typeof window === "undefined" ? undefined : window.desktopBridge;
   const native =
     desktop && /^https?:/i.test(src) ? await desktop.readMedia(src).catch(() => null) : null;
+  signal?.throwIfAborted();
   if (native && native.status >= 200 && native.status < 300) {
     return new Blob([new Uint8Array(native.data)], { type: native.mimeType });
   }
@@ -68,31 +71,32 @@ async function fetchMediaBlob(src: string): Promise<Blob> {
   );
 }
 
-async function readMediaBlob(src: string): Promise<Blob> {
+async function readMediaContent(src: string, signal?: AbortSignal): Promise<Response | Blob> {
   if (/^data:/i.test(src)) return readDataUrlBlob(src);
-  const blob = await fetchMediaBlob(src);
-  if (blob.type.split(";", 1)[0] === "text/html") {
+  const content = await fetchMediaContent(src, signal);
+  const type = content instanceof Blob ? content.type : content.headers.get("content-type");
+  if (type?.split(";", 1)[0]?.trim().toLowerCase() === "text/html") {
     throw new Error(
       m(msg("This link returned a web page instead of media. Open the original URL.")),
     );
   }
-  return blob;
+  return content;
 }
 
-export async function downloadMedia(src: string, name: string): Promise<void> {
-  const url = URL.createObjectURL(await readMediaBlob(src));
-  try {
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = name;
-    anchor.click();
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 30_000);
-  }
+export function downloadMedia(
+  name: string,
+  resolveUrl: (signal: AbortSignal) => Promise<string>,
+): Promise<void> {
+  return downloadWithProgress(name, async (signal) => {
+    const src = await resolveUrl(signal);
+    signal.throwIfAborted();
+    return readMediaContent(src, signal);
+  });
 }
 
 export async function readMediaPng(src: string): Promise<Blob> {
-  const blob = await readMediaBlob(src);
+  const content = await readMediaContent(src);
+  const blob = content instanceof Blob ? content : await content.blob();
   if (blob.type.split(";", 1)[0] === "image/png") return blob;
 
   const url = URL.createObjectURL(blob);

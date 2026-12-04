@@ -15,12 +15,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Atom, AtomRegistry } from "effect/reactivity";
 
-import {
-  type EnvironmentRpcInput,
-  type EnvironmentRpcSuccess,
-  request,
-  requestGuarded,
-} from "../rpc/client.ts";
+import { type EnvironmentRpcInput, request, requestGuarded } from "../rpc/client.ts";
 import type { EnvironmentProject } from "./models.ts";
 import {
   createAtomCommandScheduler,
@@ -32,6 +27,7 @@ import { createProject, deleteProject, updateProject } from "../operations/comma
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createFileMetadataAtoms } from "./fileMetadata.ts";
 import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
+import { invalidateProjectFileContents } from "./projectFileContents.ts";
 
 export type {
   CreateProjectInput,
@@ -61,8 +57,8 @@ function optimisticProjectFileKey(target: OptimisticProjectFileTarget): string {
 }
 
 function writtenFilePaths(
-  input: EnvironmentRpcInput<typeof WS_METHODS.projectsWriteFile>,
-  result: EnvironmentRpcSuccess<typeof WS_METHODS.projectsWriteFile>,
+  input: { readonly cwd: string; readonly relativePath: string },
+  result: { readonly relativePath: string },
 ) {
   return new Set(
     [result.relativePath, input.relativePath].map((path) =>
@@ -100,7 +96,8 @@ export function createProjectEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:projects:optimistic-file:${key}`),
     ),
   );
-  const readFile = createEnvironmentRpcQueryAtomFamily(runtime, {
+  const fileReadTargets = new WeakMap<Atom.Atom<unknown>, OptimisticProjectFileTarget>();
+  const readFileQuery = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:projects:read-file",
     tag: WS_METHODS.projectsReadFile,
     staleTimeMs: 30_000,
@@ -121,6 +118,15 @@ export function createProjectEnvironmentAtoms<R, E>(
           : fileMetadata.rememberFile(input.cwd, result, isCurrent),
       ),
   });
+  const readFile: typeof readFileQuery = (target, mountScope) => {
+    const atom = readFileQuery(target, mountScope);
+    // The backing node survives when the last reader unmounts.
+    fileReadTargets.set(atom.initialValueTarget ?? atom, {
+      environmentId: target.environmentId,
+      ...target.input,
+    });
+    return atom;
+  };
   const projectConcurrency = {
     mode: "serial" as const,
     key: ({ environmentId, input }: { environmentId: string; input: { projectId: string } }) =>
@@ -228,6 +234,33 @@ export function createProjectEnvironmentAtoms<R, E>(
       tag: WS_METHODS.projectsCreateFromThread,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    mutateEntry: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:mutate-entry",
+      tag: WS_METHODS.projectsMutateEntry,
+      scheduler: fileScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.cwd]),
+      },
+      execute: (input) =>
+        requestGuarded(WS_METHODS.projectsMutateEntry, input).pipe(
+          Effect.tap((result) =>
+            Effect.forEach(writtenFilePaths(input, result), fileMetadata.invalidateSubtree),
+          ),
+        ),
+      onSuccess: ({ environmentId, input }, registry, result) =>
+        Effect.sync(() => {
+          const paths = writtenFilePaths(input, result);
+          invalidateProjectFileContents({
+            registry,
+            environmentId,
+            paths,
+            targets: fileReadTargets,
+            optimisticFile: (target) => optimisticFileFamily(optimisticProjectFileKey(target)),
+          });
+          fileMetadata.refreshSubtrees(environmentId, paths, registry);
+        }),
     }),
     writeFile: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:write-file",

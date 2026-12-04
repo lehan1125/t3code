@@ -21,8 +21,12 @@ import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import {
   attachmentFileExtension,
   createPendingAttachmentId,
+  createWorkspaceUploadId,
   parseThreadSegmentFromAttachmentId,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
+  isWorkspaceUploadId,
+  resolveWorkspaceUploadPath,
+  workspaceUploadMarkerPath,
   resolveAttachmentPathById,
   sweepStalePendingAttachments,
 } from "../attachmentStore.ts";
@@ -89,9 +93,11 @@ export const issueAttachmentUploadUrl = Effect.fn("AttachmentUpload.issueUrl")(f
     attachmentType === "file" && isSvgAttachment(input) && !/\.svg$/i.test(input.name)
       ? `${input.name}.svg`
       : input.name;
-  const attachmentId = createPendingAttachmentId(
-    attachmentType === "file" ? attachmentFileExtension(name) : undefined,
-  );
+  const extension = attachmentType === "file" ? attachmentFileExtension(name) : undefined;
+  const attachmentId =
+    input.type === "file" && input.purpose === "workspace"
+      ? createWorkspaceUploadId(attachmentFileExtension(name))
+      : createPendingAttachmentId(extension);
   const expiresAt = nowMs + ATTACHMENT_UPLOAD_URL_TTL_MS;
   const encodedPayload = base64UrlEncode(
     encodeAttachmentUploadClaims({
@@ -181,6 +187,10 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const workspaceUpload = isWorkspaceUploadId(claims.attachmentId);
+  const consumedMarker = workspaceUpload
+    ? workspaceUploadMarkerPath(config.attachmentsDir, claims.attachmentId)
+    : null;
   let receivedBytes = 0;
   const bodyStream = body instanceof Uint8Array ? Stream.make(body) : body;
   return yield* Effect.gen(function* () {
@@ -199,6 +209,13 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
         ok: false,
         status: 400,
         detail: `Body was ${receivedBytes} bytes, expected ${claims.sizeBytes}.`,
+      } satisfies StoreAttachmentUploadResult;
+    }
+    if (consumedMarker !== null && (yield* fileSystem.exists(consumedMarker))) {
+      return {
+        ok: false,
+        status: 409,
+        detail: "Workspace upload already consumed.",
       } satisfies StoreAttachmentUploadResult;
     }
     // Publishing without replacement keeps an upload and its cached text immutable.
@@ -245,6 +262,13 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
         return { ok: false, status: 409, detail: "Attachment already uploaded." };
       }
     }
+    if (consumedMarker !== null && (yield* fileSystem.exists(consumedMarker))) {
+      return {
+        ok: false,
+        status: 409,
+        detail: "Workspace upload already consumed.",
+      } satisfies StoreAttachmentUploadResult;
+    }
     const documents = yield* DocumentText.DocumentText;
     yield* documents.ensure(finalPath);
     return { ok: true } satisfies StoreAttachmentUploadResult;
@@ -270,12 +294,17 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
 export const deletePendingAttachment = Effect.fn("AttachmentUpload.deletePending")(function* (
   attachmentId: string,
 ) {
-  if (parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT) {
+  if (
+    parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT &&
+    !isWorkspaceUploadId(attachmentId)
+  ) {
     return;
   }
 
   const config = yield* ServerConfig.ServerConfig;
-  const attachmentPath = resolveAttachmentPathById({
+  const attachmentPath = (
+    isWorkspaceUploadId(attachmentId) ? resolveWorkspaceUploadPath : resolveAttachmentPathById
+  )({
     attachmentsDir: config.attachmentsDir,
     attachmentId,
   });

@@ -1,4 +1,6 @@
 import * as NodeOS from "node:os";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect FileSystem does not expose statfs.
+import * as NodeFSP from "node:fs/promises";
 import type { HostResourcesSnapshot } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cache from "effect/Cache";
@@ -8,7 +10,16 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+class HostDiskReadError extends Schema.TaggedError<HostDiskReadError>()("HostDiskReadError", {
+  cause: Schema.Defect(),
+}) {
+  override get message(): string {
+    return "Could not read home volume capacity";
+  }
+}
 
 export class HostResources extends Context.Service<
   HostResources,
@@ -76,6 +87,32 @@ const make = Effect.fn("makeHostResources")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const readFile = (path: string) => fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
+
+  let diskReadInProgress = false;
+  const readDisk = Effect.tryPromise({
+    try: async () => {
+      if (diskReadInProgress) return undefined;
+      diskReadInProgress = true;
+      try {
+        const stats = await NodeFSP.statfs(NodeOS.homedir());
+        return {
+          totalBytes: stats.blocks * stats.bsize,
+          availableBytes: stats.bavail * stats.bsize,
+        };
+      } finally {
+        // A timeout interrupts the sample, but the native read can still be running.
+        diskReadInProgress = false;
+      }
+    },
+    catch: (cause) => new HostDiskReadError({ cause }),
+  }).pipe(
+    Effect.timeout("1 second"),
+    Effect.catch((cause) =>
+      Effect.logWarning("Could not read home volume capacity", { cause }).pipe(
+        Effect.as(undefined),
+      ),
+    ),
+  );
 
   const sample = Effect.fn("HostResources.sample")(function* () {
     // cgroup v2 only; limits of the server's own cgroup, which is `/` inside a container.
@@ -172,12 +209,19 @@ const make = Effect.fn("makeHostResources")(function* () {
         memoryMax - (memoryCurrent - reclaimable),
       );
     }
+    const disk = yield* readDisk;
+    const [oneMinute, fiveMinutes, fifteenMinutes] = NodeOS.loadavg();
     return {
       sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
       cpuUtilization,
       cpuCount,
       availableMemoryBytes: Math.min(totalMemoryBytes, Math.max(0, availableMemoryBytes)),
       totalMemoryBytes,
+      uptimeSeconds: Math.floor(NodeOS.uptime()),
+      ...(platform === "win32"
+        ? {}
+        : { loadAverage: [oneMinute!, fiveMinutes!, fifteenMinutes!] as const }),
+      ...(disk === undefined ? {} : { disk }),
     };
   });
 

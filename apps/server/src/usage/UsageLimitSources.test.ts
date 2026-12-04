@@ -4,15 +4,19 @@ import {
   ProviderDriverKind,
   SecretProviderId,
   ServerConfigStreamEvent,
+  type ServerSettings as ServerSettingsValue,
   UsageLimitSourceId,
   type ServerProviderUsageWindow,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -23,6 +27,63 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 
 const encodeConfigEvent = Schema.encodeSync(ServerConfigStreamEvent);
+
+it.effect("reschedules external usage when the configured interval changes", () =>
+  Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const changes = yield* PubSub.unbounded<ServerSettingsValue>();
+    const reads = yield* Queue.unbounded<void>();
+    yield* UsageLimitSources.make.pipe(
+      Effect.provideService(ServerSettings.ServerSettingsService, {
+        ...settings,
+        subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
+      }),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Queue.offer(reads, undefined).pipe(
+            Effect.as(HttpClientResponse.fromWeb(request, Response.json({ files: [] }))),
+          ),
+        ),
+      ),
+    );
+    yield* Queue.take(reads);
+    yield* TestClock.adjust("5 seconds");
+    yield* settings.updateSettings({
+      backgroundActivity: {
+        profile: "custom",
+        overrides: { providerHealthRefreshInterval: Duration.seconds(2) },
+      },
+    });
+    yield* PubSub.publish(changes, yield* settings.getSettings);
+    yield* TestClock.adjust("1 second");
+    expect(yield* Queue.size(reads)).toBe(0);
+    yield* TestClock.adjust("1 second");
+    expect(yield* Queue.size(reads)).toBe(1);
+  }).pipe(
+    Effect.provide([
+      ServerSettings.layerTest({
+        backgroundActivity: {
+          profile: "custom",
+          overrides: { providerHealthRefreshInterval: Duration.minutes(5) },
+        },
+        usageLimitSources: {
+          [UsageLimitSourceId.make("hub")]: {
+            kind: "cliproxy",
+            url: "https://hub.test",
+            managementKey: "test-key",
+            enabled: true,
+          },
+        },
+      }),
+      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+        shouldRunScopeWork: () => Effect.succeed(true),
+      }),
+      Layer.mock(SecretResolver.SecretResolver)({ read: () => Effect.succeed([]) }),
+      NodeCrypto.layer,
+    ]),
+  ),
+);
 
 it.effect("keeps malformed source URLs encodable for config subscribers", () =>
   Effect.gen(function* () {

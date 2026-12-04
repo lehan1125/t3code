@@ -4,9 +4,43 @@ import {
   breadcrumbPathOf,
   fileBreadcrumbChildren,
   fileBreadcrumbs,
+  filePathAffectedByMutation,
   isListableHostFolder,
   retainedBreadcrumbTrail,
 } from "./filePath";
+
+describe("filePathAffectedByMutation", () => {
+  it("matches lexical paths and canonical aliases without matching other files", () => {
+    const mutation = { cwd: "/repo", paths: ["folder"], resolvedPath: "/repo/folder" };
+    expect(
+      filePathAffectedByMutation(
+        { cwd: "/repo", relativePath: "alias/edit.txt", resolvedPath: "/repo/folder/edit.txt" },
+        mutation,
+      ),
+    ).toBe(true);
+    expect(
+      filePathAffectedByMutation({ cwd: "/repo", relativePath: "folder/edit.txt" }, mutation),
+    ).toBe(true);
+    expect(
+      filePathAffectedByMutation(
+        { cwd: "/repo", relativePath: "alias/other.txt", resolvedPath: "/repo/other.txt" },
+        mutation,
+      ),
+    ).toBe(false);
+    expect(
+      filePathAffectedByMutation(
+        { cwd: "/repo", relativePath: "alias/edit.txt", resolvedPath: "/repo/folder/edit.txt" },
+        { cwd: "/repo", paths: ["folder"] },
+      ),
+    ).toBe(false);
+    expect(
+      filePathAffectedByMutation(
+        { cwd: "C:\\Repo", relativePath: "alias/a.txt", resolvedPath: "C:\\REPO\\Folder\\a.txt" },
+        { cwd: "C:\\Repo", paths: ["folder"], resolvedPath: "c:\\repo\\folder" },
+      ),
+    ).toBe(true);
+  });
+});
 
 describe("fileBreadcrumbs", () => {
   it("starts host paths outside the workspace at the filesystem root", () => {

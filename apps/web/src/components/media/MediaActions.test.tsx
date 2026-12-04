@@ -26,6 +26,7 @@ const state = vi.hoisted(() => ({
   clipboard: vi.fn(),
   copyText: vi.fn(),
   menuFinished: null as (() => void) | null,
+  downloadError: null as unknown,
 }));
 
 vi.mock("react", async (importOriginal) => ({
@@ -126,7 +127,16 @@ beforeEach(() => {
   state.mint
     .mockReset()
     .mockResolvedValue(AsyncResult.success({ relativeUrl: "/api/assets/image.png", expiresAt: 1 }));
-  state.download.mockReset().mockResolvedValue(undefined);
+  state.downloadError = null;
+  state.download.mockReset().mockImplementation(async (_name, resolveUrl) => {
+    try {
+      await resolveUrl(new AbortController().signal);
+    } catch (error) {
+      state.downloadError = error;
+    } finally {
+      state.menuFinished?.();
+    }
+  });
   state.png.mockReset().mockResolvedValue(new Blob(["png"], { type: "image/png" }));
   state.showMenu.mockReset().mockResolvedValue(null);
   state.openFile.mockReset();
@@ -158,10 +168,13 @@ it.each(["workspace-file", "media-file"] as const)(
       { x: 1, y: 1 },
       "mouse",
     );
-    await expect(useMediaActions(source).save()).rejects.toThrow("cannot read host files");
+    await useMediaActions(source).save();
+    expect(state.downloadError).toMatchObject({
+      message: "This connection cannot read host files.",
+    });
     await expect(useMediaActions(source).copyImage()).rejects.toThrow("cannot read host files");
     expect(state.mint).not.toHaveBeenCalled();
-    expect(state.download).not.toHaveBeenCalled();
+
     expect(state.clipboard).not.toHaveBeenCalled();
   },
 );
@@ -182,7 +195,11 @@ it.each(["save", "copy-image", "open-file"])(
     await completed.promise;
 
     expect(state.mint).not.toHaveBeenCalled();
-    expect(state.download).not.toHaveBeenCalled();
+    if (action === "save")
+      expect(state.downloadError).toMatchObject({
+        message: "This connection cannot read host files.",
+      });
+    else expect(state.download).not.toHaveBeenCalled();
     expect(state.clipboard).not.toHaveBeenCalled();
     expect(state.openFile).not.toHaveBeenCalled();
   },

@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -267,18 +268,34 @@ export const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
+  const refreshInterval = (settings: ServerSettings) =>
+    resolveServerBackgroundActivitySettings(settings).providerHealthRefreshInterval;
   const interval = settingsService.getSettings.pipe(
-    Effect.map(
-      (settings) => resolveServerBackgroundActivitySettings(settings).providerHealthRefreshInterval,
-    ),
+    Effect.map(refreshInterval),
     Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
+  );
+  const intervalChanges = yield* Queue.sliding<void>(1);
+  const settingsChanges = yield* settingsService.subscribeChanges;
+  yield* Stream.concat(
+    Stream.fromEffect(interval),
+    settingsChanges.pipe(Stream.map(refreshInterval)),
+  ).pipe(
+    Stream.map(Duration.toMillis),
+    Stream.changes,
+    Stream.drop(1),
+    Stream.runForEach(() => Queue.offer(intervalChanges, undefined).pipe(Effect.asVoid)),
+    Effect.forkScoped,
   );
   yield* Effect.forever(
     interval.pipe(
-      Effect.flatMap((wait) => Effect.sleep(Duration.isPositive(wait) ? wait : "60 seconds")),
-      Effect.andThen(interval),
-      Effect.flatMap((current) =>
-        Duration.isPositive(current)
+      Effect.flatMap((wait) =>
+        Effect.raceFirst(
+          Duration.isPositive(wait) ? Effect.sleep(wait).pipe(Effect.as(true)) : Effect.never,
+          Queue.take(intervalChanges).pipe(Effect.as(false)),
+        ),
+      ),
+      Effect.flatMap((elapsed) =>
+        elapsed
           ? backgroundPolicy.shouldRunScopeWork({ type: "provider-status" })
           : Effect.succeed(false),
       ),

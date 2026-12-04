@@ -27,6 +27,10 @@ const ATTACHMENT_ID_PATTERN = new RegExp(
 );
 
 export const PENDING_ATTACHMENT_THREAD_SEGMENT = "pending";
+const WORKSPACE_UPLOAD_ID_PATTERN = new RegExp(
+  `^workspaceupload\\.(${ATTACHMENT_ID_UUID_PATTERN})-(${ATTACHMENT_ID_FILE_EXTENSION_PATTERN})$`,
+  "i",
+);
 const PENDING_ATTACHMENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PARTIAL_UPLOAD_MAX_AGE_MS = 60 * 60 * 1000;
 
@@ -66,6 +70,36 @@ function attachmentIdExtensionSuffix(extension: string | undefined): string {
 
 export function createPendingAttachmentId(extension?: string): string {
   return `${PENDING_ATTACHMENT_THREAD_SEGMENT}-${NodeCrypto.randomUUID()}${attachmentIdExtensionSuffix(extension)}`;
+}
+
+export function createWorkspaceUploadId(extension: string): string {
+  return `workspaceupload.${NodeCrypto.randomUUID()}${attachmentIdExtensionSuffix(extension)}`;
+}
+
+export function isWorkspaceUploadId(id: string): boolean {
+  return WORKSPACE_UPLOAD_ID_PATTERN.test(id);
+}
+
+const WORKSPACE_UPLOAD_MARKER_DIRECTORY = ".workspace-upload-markers";
+export function workspaceUploadMarkerDirectory(attachmentsDir: string): string {
+  return NodePath.join(attachmentsDir, WORKSPACE_UPLOAD_MARKER_DIRECTORY);
+}
+export function workspaceUploadMarkerPath(attachmentsDir: string, attachmentId: string): string {
+  if (!isWorkspaceUploadId(attachmentId)) throw new Error("Invalid workspace upload ID.");
+  return NodePath.join(workspaceUploadMarkerDirectory(attachmentsDir), attachmentId);
+}
+
+export function resolveWorkspaceUploadPath(input: {
+  readonly attachmentsDir: string;
+  readonly attachmentId: string;
+}): string | null {
+  const extension = input.attachmentId.match(WORKSPACE_UPLOAD_ID_PATTERN)?.[2];
+  if (!extension) return null;
+  const result = resolveAttachmentRelativePath({
+    attachmentsDir: input.attachmentsDir,
+    relativePath: `${input.attachmentId}.${extension.toLowerCase()}`,
+  });
+  return result && NodeFS.existsSync(result) ? result : null;
 }
 
 export function parseAttachmentUuid(attachmentId: string): string | null {
@@ -272,15 +306,38 @@ export function sweepStalePendingAttachments(input: {
   }
 
   let deleted = 0;
+  const markerDirectory = workspaceUploadMarkerDirectory(input.attachmentsDir);
+  let markers: string[];
+  try {
+    markers = NodeFS.readdirSync(markerDirectory);
+  } catch {
+    markers = [];
+  }
+  for (const marker of markers) {
+    if (!isWorkspaceUploadId(marker)) continue;
+    const markerPath = workspaceUploadMarkerPath(input.attachmentsDir, marker);
+    try {
+      if (input.nowMs - NodeFS.statSync(markerPath).mtimeMs > PENDING_ATTACHMENT_MAX_AGE_MS) {
+        NodeFS.unlinkSync(markerPath);
+        deleted += 1;
+      }
+    } catch {
+      continue;
+    }
+  }
   for (const entry of entries) {
     const isPartial = entry.endsWith(".part");
     if (!isPartial) {
-      const attachmentId = parseAttachmentIdFromRelativePath(
-        entry.endsWith(".txt") && entry.slice(0, -4).includes(".") ? entry.slice(0, -4) : entry,
-      );
+      const baseEntry =
+        entry.endsWith(".txt") && entry.slice(0, -4).includes(".") ? entry.slice(0, -4) : entry;
+      const workspaceId = entry.slice(0, entry.lastIndexOf("."));
+      const workspaceSidecarId = baseEntry.slice(0, baseEntry.lastIndexOf("."));
+      const attachmentId = parseAttachmentIdFromRelativePath(baseEntry);
       if (
-        !attachmentId ||
-        parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT
+        !isWorkspaceUploadId(workspaceId) &&
+        !isWorkspaceUploadId(workspaceSidecarId) &&
+        (!attachmentId ||
+          parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT)
       ) {
         continue;
       }

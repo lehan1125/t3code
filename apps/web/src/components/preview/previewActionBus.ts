@@ -4,6 +4,7 @@ export type PreviewAction =
   | "back"
   | "forward"
   | "focus-url"
+  | "focus-file-path"
   | "zoom-in"
   | "zoom-out"
   | "reset-zoom"

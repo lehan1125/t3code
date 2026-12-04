@@ -29,6 +29,7 @@ import {
   getUnsavedProjectFileQueryData,
   resolveProjectFileQueryData,
   setProjectFileQueryData,
+  unsavedProjectFilePaths,
 } from "./projectFilesQueryState";
 
 const environmentId = EnvironmentId.make("environment-project-files-query-test");
@@ -52,6 +53,28 @@ describe("project files queries", () => {
     drainRegistryTasks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("retains a canonical path in unsaved content and finds it through an alias", () => {
+    vi.stubGlobal("window", {});
+    appAtomRegistry.set(optimisticFile, {
+      saved: false,
+      data: {
+        relativePath: "convex.json",
+        contents: "before",
+        byteLength: 6,
+        truncated: false,
+        resolvedPath: "/repo/folder/convex.json",
+      },
+    });
+    setProjectFileQueryData(environmentId, "/repo", "convex.json", "edited");
+    expect(
+      getUnsavedProjectFileQueryData(environmentId, "/repo", "convex.json")?.resolvedPath,
+    ).toBe("/repo/folder/convex.json");
+    expect(unsavedProjectFilePaths(environmentId, "/repo", ["folder"], "/repo/folder")).toEqual([
+      "convex.json",
+    ]);
+    expect(unsavedProjectFilePaths(environmentId, "/repo", ["folder"])).toEqual([]);
   });
 
   it("resumes an unsaved draft after closing the preview and restoring write access", async () => {

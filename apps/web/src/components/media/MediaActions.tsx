@@ -81,7 +81,7 @@ export function useMediaActions(source: MediaActionSource) {
     reportFailure: false,
     refresh: true,
   });
-  const actionUrl = async () => {
+  const actionUrl = async (signal?: AbortSignal) => {
     assertCanReadMedia();
     if (!source.asset) {
       if (!source.src) {
@@ -92,16 +92,17 @@ export function useMediaActions(source: MediaActionSource) {
     const { environmentId, resource } = source.asset;
     const connection = readPreparedConnection(environmentId);
     if (!connection) throw new Error(m(msg("Reconnect to this environment and try again.")));
-    const result = await createAssetUrl({ environmentId, input: { resource } });
+    const result = await createAssetUrl(
+      { environmentId, input: { resource } },
+      signal ? { signal } : undefined,
+    );
     if (result._tag === "Failure") throw squashAtomCommandFailure(result);
     assertCanReadMedia();
     const url = resolveAssetUrl(connection.httpBaseUrl, result.value.relativeUrl);
     if (!url) throw new Error(m(msg("The environment returned an invalid media URL.")));
     return url;
   };
-  const save = async () => {
-    await downloadMedia(await actionUrl(), mediaFileName(source));
-  };
+  const save = () => downloadMedia(mediaFileName(source), actionUrl);
   const copyImage = async () => {
     assertCanReadMedia();
     if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
@@ -219,17 +220,14 @@ export function MediaActions({
       } else if (action === "open-file") {
         assertCanReadMedia();
         source.onOpenFile?.();
-      } else if (action === "save" || action === "copy-image") {
+      } else if (action === "save") {
+        await save();
+      } else if (action === "copy-image") {
         progressToast = toastManager.add({
           type: "loading",
-          title:
-            action === "save"
-              ? isImage
-                ? m(msg("Preparing image download…"))
-                : m(msg("Preparing video download…"))
-              : m(msg("Copying image…")),
+          title: m(msg("Copying image…")),
         });
-        await (action === "save" ? save() : copyImage());
+        await copyImage();
         toastManager.close(progressToast);
       }
     });

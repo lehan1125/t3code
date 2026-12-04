@@ -954,6 +954,8 @@ export function PreviewView({
         case "focus-url":
           urlInputRef.current?.focus();
           return;
+        case "focus-file-path":
+          return;
         case "zoom-in":
           handleZoomIn();
           return;

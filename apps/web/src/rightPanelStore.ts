@@ -19,6 +19,10 @@ import {
 } from "./linkedThreadSurface";
 import type { ThreadPanelPresentation } from "./rightPanelLayout";
 import type { ChatFileAttachment } from "./types";
+import {
+  reconcileFileEntryTabs,
+  type FileEntryTabMutation,
+} from "./components/files/fileEntryTabs";
 
 const RIGHT_PANEL_KINDS = [
   "diff",
@@ -199,6 +203,12 @@ interface RightPanelStoreState {
   renameDevice: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
   openBrowser: (ref: ScopedThreadRef, tabId: string | null) => void;
   openFile: (ref: ScopedThreadRef, relativePath: string, line?: number) => void;
+  applyFileEntryMutation: (input: {
+    readonly threadCwds: ReadonlyMap<string, string>;
+    readonly cwd: string;
+    readonly mutation: FileEntryTabMutation;
+    readonly resolveTabPath?: (cwd: string, path: string) => string | undefined;
+  }) => void;
   /** Moves in place; "" opens the root explorer. folderTrail keeps the return path; keepSource opens beside the source. */
   navigateFolder: (
     ref: ScopedThreadRef,
@@ -1038,6 +1048,17 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             };
           }),
         ),
+      applyFileEntryMutation: ({ threadCwds, ...context }) =>
+        set((state) => {
+          let byThreadKey = state.byThreadKey;
+          for (const [key, tabCwd] of threadCwds) {
+            if (!byThreadKey[key]) continue;
+            byThreadKey = updateThreadStateMap(byThreadKey, key, (current) =>
+              reconcileFileEntryTabs(current, { ...context, tabCwd }),
+            );
+          }
+          return byThreadKey === state.byThreadKey ? state : { byThreadKey };
+        }),
       navigateFolder: (ref, surfaceId, relativePath, folderTrail, keepSource = false) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {

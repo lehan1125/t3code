@@ -10,6 +10,8 @@ import type {
   ProjectReadFileResult,
   ProjectWriteFileInput,
   ProjectWriteFileResult,
+  ProjectMutateEntryInput,
+  ProjectMutateEntryResult,
 } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -26,6 +28,8 @@ import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
+import * as ServerConfig from "../config.ts";
+import { mutateWorkspaceEntry, WorkspaceEntryValidationError } from "./workspaceEntryMutations.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
@@ -102,6 +106,20 @@ export class WorkspaceBinaryFileError extends Schema.TaggedError<WorkspaceBinary
   }
 }
 
+export class WorkspaceEntryMutationError extends Schema.TaggedError<WorkspaceEntryMutationError>()(
+  "WorkspaceEntryMutationError",
+  { operation: Schema.String, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    if (this.cause instanceof WorkspaceEntryValidationError) return this.cause.message;
+    const code = this.cause instanceof Error && "code" in this.cause ? this.cause.code : undefined;
+    if (code === "EEXIST" || code === "ENOTEMPTY") return "The destination already exists.";
+    if (code === "EXDEV") return "Cannot move an entry across filesystems.";
+    if (code === "ENOENT") return "The file, folder, or upload no longer exists.";
+    return `Failed to ${this.operation} the workspace entry.`;
+  }
+}
+
 export const WorkspaceFileSystemError = Schema.Union([
   WorkspaceFileSystemOperationError,
   WorkspaceFilePathEscapeError,
@@ -131,6 +149,12 @@ export class WorkspaceFileSystem extends Context.Service<
       | WorkspaceFileSystemError
       | WorkspacePaths.WorkspacePathOutsideRootError
       | KnownWorkspaces.UnknownWorkspaceError
+    >;
+    readonly mutateEntry: (
+      input: ProjectMutateEntryInput,
+    ) => Effect.Effect<
+      ProjectMutateEntryResult,
+      WorkspaceEntryMutationError | KnownWorkspaces.UnknownWorkspaceError
     >;
   }
 >()("t3/workspace/WorkspaceFileSystem") {}
@@ -165,13 +189,18 @@ export const make = Effect.gen(function* () {
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const config = yield* ServerConfig.ServerConfig;
+  const platform = yield* HostProcess.Platform;
 
   const toHostPath = (requestedPath: string) =>
     toHostDrivePath(requestedPath).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
 
-  const metadataForPath = Effect.fnUntraced(function* (requestedPath: string) {
+  const metadataForPath = Effect.fnUntraced(function* (
+    requestedPath: string,
+    resolvePath: boolean,
+  ) {
     const expandedPath = expandHomePath(
       yield* toHostPath(requestedPath),
       yield* HostProcess.HomeDirectory,
@@ -179,17 +208,28 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
-    const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
+    const resolution = resolvePath
+      ? yield* Effect.tryPromise({
+          try: () => Promise.all([NodeFSP.realpath(expandedPath), NodeFSP.lstat(expandedPath)]),
+          catch: () => undefined,
+        }).pipe(Effect.option)
+      : undefined;
+    if (resolution?._tag === "None") return null;
+    const identity = resolution
+      ? { resolvedPath: resolution.value[0], symbolicLink: resolution.value[1].isSymbolicLink() }
+      : {};
+    const target = identity.resolvedPath ?? expandedPath;
+    const stat = yield* fileSystem.stat(target).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
-    if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
-    if (stat.value.type === "Directory") return { kind: "directory" } as const;
-    if (stat.value.type !== "File") return { kind: "other" } as const;
+    if (stat._tag === "None" || (yield* isServerInternalPath(target))) return null;
+    if (stat.value.type === "Directory") return { kind: "directory", ...identity } as const;
+    if (stat.value.type !== "File") return { kind: "other", ...identity } as const;
     let mimeType: string | undefined;
     if (path.extname(expandedPath) === "" && stat.value.size > 0) {
       mimeType = yield* Effect.tryPromise({
         try: async () => {
           const handle = await NodeFSP.open(
-            expandedPath,
+            target,
             NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK,
           );
           try {
@@ -207,6 +247,7 @@ export const make = Effect.gen(function* () {
     return {
       kind: "file",
       byteLength: Number(stat.value.size),
+      ...identity,
       ...(mimeType === undefined ? {} : { mimeType }),
     } satisfies FilesystemEntryMetadata;
   });
@@ -215,7 +256,11 @@ export const make = Effect.gen(function* () {
     "WorkspaceFileSystem.getMetadata",
   )(function* (input) {
     const paths = [...new Set(input.paths)];
-    const entries = yield* Effect.forEach(paths, metadataForPath, { concurrency: 8 });
+    const entries = yield* Effect.forEach(
+      paths,
+      (requestedPath) => metadataForPath(requestedPath, input.resolvePath === true),
+      { concurrency: 8 },
+    );
     const byPath = new Map(paths.map((value, index) => [value, entries[index] ?? null]));
     return { entries: input.paths.map((value) => byPath.get(value) ?? null) };
   });
@@ -482,7 +527,13 @@ export const make = Effect.gen(function* () {
               new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
             catch: binaryFileError,
           });
-          return { relativePath: target.relativePath, contents, byteLength: stat.size, truncated };
+          return {
+            relativePath: target.relativePath,
+            resolvedPath: realTargetPath,
+            contents,
+            byteLength: stat.size,
+            truncated,
+          };
         }),
       (handle) =>
         handle === null
@@ -642,7 +693,26 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  const mutateEntry: WorkspaceFileSystem["Service"]["mutateEntry"] = Effect.fn(
+    "WorkspaceFileSystem.mutateEntry",
+  )(function* (input) {
+    yield* knownWorkspaces.assertContains(input.cwd);
+    const result = yield* Effect.tryPromise({
+      try: () =>
+        mutateWorkspaceEntry(input, {
+          attachmentsDir: config.attachmentsDir,
+          stateDir: config.stateDir,
+          secretsDir: config.secretsDir,
+          isInGitFolder,
+          platform,
+        }),
+      catch: (cause) => new WorkspaceEntryMutationError({ operation: input.operation, cause }),
+    }).pipe(Effect.uninterruptible);
+    yield* workspaceEntries.refresh(input.cwd);
+    return result;
+  });
+
+  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile, mutateEntry });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);

@@ -1,5 +1,34 @@
 import type { ProjectEntry } from "@t3tools/contracts";
-import { isWindowsAbsolutePath, isHostPath } from "@t3tools/shared/path";
+import {
+  isWindowsAbsolutePath,
+  isHostPath,
+  resolveWorkspaceFilePath,
+  workspaceRelativeFilePath,
+} from "@t3tools/shared/path";
+
+export function filePathAffectedByMutation(
+  target: {
+    readonly cwd: string;
+    readonly relativePath: string;
+    readonly resolvedPath?: string | undefined;
+  },
+  mutation: {
+    readonly cwd: string;
+    readonly paths: readonly string[];
+    readonly resolvedPath?: string | undefined;
+  },
+): boolean {
+  const absolute = resolveWorkspaceFilePath(target.relativePath, target.cwd);
+  return (
+    (target.resolvedPath !== undefined &&
+      mutation.resolvedPath !== undefined &&
+      workspaceRelativeFilePath(target.resolvedPath, mutation.resolvedPath) !== null) ||
+    mutation.paths.some(
+      (path) =>
+        workspaceRelativeFilePath(absolute, resolveWorkspaceFilePath(path, mutation.cwd)) !== null,
+    )
+  );
+}
 
 export interface FileBreadcrumb {
   label: string;

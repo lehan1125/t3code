@@ -182,7 +182,18 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         dispatchPreviewAction("toggle-panel");
       },
       "preview.refresh": previewCommand("refresh"),
-      "preview.focusUrl": previewCommand("focus-url"),
+      "preview.focusUrl": (event) => {
+        const panel =
+          typeof document === "undefined"
+            ? null
+            : document.activeElement?.closest("[data-preview-panel-mode]");
+        if (panel?.querySelector("[data-file-path-bar]")) {
+          claim(event);
+          dispatchPreviewAction("focus-file-path");
+          return;
+        }
+        previewCommand("focus-url")(event);
+      },
       "preview.zoomIn": zoomCommand("zoom-in"),
       "preview.zoomOut": zoomCommand("zoom-out"),
       "preview.resetZoom": zoomCommand("reset-zoom"),

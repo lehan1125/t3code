@@ -376,6 +376,41 @@ describe("makeManagedServerProvider", () => {
     ),
   );
 
+  it.effect("publishes fresh usage when a periodic probe is due before the cache expires", () =>
+    Effect.gen(function* () {
+      const reads = yield* Ref.make(0);
+      const cache = yield* Cache.makeWith(
+        () =>
+          Ref.updateAndGet(reads, (count) => count + 1).pipe(
+            Effect.map(
+              (usedPercent) =>
+                ({
+                  ...refreshedSnapshot,
+                  usageLimits: {
+                    checkedAt: refreshedSnapshot.checkedAt,
+                    windows: [{ id: "session", kind: "session", label: "Session", usedPercent }],
+                  },
+                }) satisfies ServerProvider,
+            ),
+          ),
+        { capacity: 1, timeToLive: () => "5 minutes" },
+      );
+      const provider = yield* makeManagedServerProvider<TestSettings>({
+        resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+        getSettings: Effect.succeed({ enabled: true }),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot: () => Effect.succeed(initialSnapshot),
+        checkProvider: Cache.get(cache, "usage"),
+        invalidateUsageCache: Cache.invalidateAll(cache),
+        refreshInterval: "10 seconds",
+      });
+      yield* provider.streamChanges.pipe(Stream.take(1), Stream.runDrain);
+      yield* TestClock.adjust("10 seconds");
+      assert.strictEqual((yield* provider.getSnapshot).usageLimits?.windows[0]?.usedPercent, 2);
+    }).pipe(Effect.provide([layerAlwaysRunTest, TestClock.layer()])),
+  );
+
   it.effect("stops periodic recovery checks once the snapshot is ready", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -1173,13 +1173,13 @@ export function EnvironmentProviderSettings({
               {searchableSetting("provider-health-check-interval").title}
               <PolicyTooltip>
                 {gt(
-                  "This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.",
+                  "The shared Background activity policy decides whether provider health and usage checks run when this timer fires. Custom intervals appear as Advanced in Maintenance settings.",
                 )}
               </PolicyTooltip>
             </span>
           }
           description={gt(
-            "Refresh provider status, versions, and models in the background. Set to 0 to disable.",
+            "Refresh provider status, versions, and usage limits in the background. Set to 0 to disable.",
           )}
           resetAction={
             providerHealthRefreshIntervalSeconds !== defaultProviderHealthRefreshIntervalSeconds ? (

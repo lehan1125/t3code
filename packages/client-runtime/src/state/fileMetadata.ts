@@ -7,7 +7,11 @@ import {
   type ThreadId,
   WS_METHODS,
 } from "@t3tools/contracts";
-import { normalizeProjectPathForComparison, resolveWorkspaceFilePath } from "@t3tools/shared/path";
+import {
+  normalizeProjectPathForComparison,
+  resolveWorkspaceFilePath,
+  workspaceRelativeFilePath,
+} from "@t3tools/shared/path";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -40,6 +44,12 @@ type RetainedMetadata = Map<string, CachedMetadata>;
 interface FileMetadataInput {
   path: string;
   threadId?: ThreadId;
+}
+
+function pathsInSubtree(entries: ReadonlyMap<string, unknown> | undefined, root: string) {
+  return [...(entries?.keys() ?? [])].filter(
+    (path) => workspaceRelativeFilePath(path, root) !== null,
+  );
 }
 
 class FileMetadataRequest extends Request.Class<
@@ -77,9 +87,12 @@ export function createFileMetadataAtoms<R, E>(
       });
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`file-metadata-thread:${key}`)),
   );
-  const revisions = Atom.family((key: string) =>
-    Atom.make(0).pipe(Atom.withLabel(`file-metadata-revision:${key}`)),
-  );
+  const revisionTargets = new WeakMap<Atom.Atom<unknown>, readonly [EnvironmentId, string]>();
+  const revisions = Atom.family((key: string) => {
+    const signal = Atom.make(0).pipe(Atom.withLabel(`file-metadata-revision:${key}`));
+    revisionTargets.set(signal, JSON.parse(key) as [EnvironmentId, string]);
+    return signal;
+  });
   const revision = (environmentId: EnvironmentId, path: string) =>
     revisions(JSON.stringify([environmentId, normalizeProjectPathForComparison(path)]));
   const knownEntry = (session: RpcSession, path: string, now: number) => {
@@ -283,16 +296,26 @@ export function createFileMetadataAtoms<R, E>(
     }
   });
 
-  const invalidate = Effect.fnUntraced(function* (path: string) {
+  const invalidateMetadata = Effect.fnUntraced(function* (
+    path: string,
+    includeDescendants: boolean,
+  ) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const session = yield* SubscriptionRef.get(supervisor.session);
-    if (session._tag === "Some") {
-      invalidationVersions.set(session.value, (invalidationVersions.get(session.value) ?? 0) + 1);
-      const key = normalizeProjectPathForComparison(path);
-      for (const token of inFlight.get(session.value)?.get(key) ?? []) token.valid = false;
-      cache.get(session.value)?.delete(key);
-      for (const thread of retainedThreads.values())
-        thread.sessions.get(session.value)?.delete(normalizeProjectPathForComparison(path));
+    if (session._tag === "None") return;
+    invalidationVersions.set(session.value, (invalidationVersions.get(session.value) ?? 0) + 1);
+    const key = normalizeProjectPathForComparison(path);
+    const affectedKeys = (entries: ReadonlyMap<string, unknown> | undefined) =>
+      includeDescendants ? pathsInSubtree(entries, key) : [key];
+    const pending = inFlight.get(session.value);
+    for (const affected of affectedKeys(pending)) {
+      for (const token of pending?.get(affected) ?? []) token.valid = false;
+    }
+    const cached = cache.get(session.value);
+    for (const affected of affectedKeys(cached)) cached?.delete(affected);
+    for (const thread of retainedThreads.values()) {
+      const retained = thread.sessions.get(session.value);
+      for (const affected of affectedKeys(retained)) retained?.delete(affected);
     }
   });
 
@@ -355,13 +378,32 @@ export function createFileMetadataAtoms<R, E>(
     registry.set(signal, registry.get(signal) + 1);
   };
 
+  const refreshSubtrees = (
+    environmentId: EnvironmentId,
+    paths: ReadonlySet<string>,
+    registry: AtomRegistry.AtomRegistry,
+  ) => {
+    const roots = [...paths].map(normalizeProjectPathForComparison);
+    Atom.batch(() => {
+      for (const { atom } of registry.getNodes().values()) {
+        const target = revisionTargets.get(atom);
+        if (target?.[0] !== environmentId) continue;
+        if (roots.some((root) => workspaceRelativeFilePath(target[1], root) !== null)) {
+          refreshPath(environmentId, target[1], registry);
+        }
+      }
+    });
+  };
+
   return {
     metadata,
     retainThread: (ref: ScopedThreadRef) => retainThreadFamily(threadKey(ref)),
     rememberEntries,
     rememberFile,
     seedAfterRead,
-    invalidate,
+    invalidate: (path: string) => invalidateMetadata(path, false),
+    invalidateSubtree: (path: string) => invalidateMetadata(path, true),
     refreshPath,
+    refreshSubtrees,
   };
 }
