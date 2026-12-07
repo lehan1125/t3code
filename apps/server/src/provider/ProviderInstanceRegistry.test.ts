@@ -21,6 +21,7 @@ import {
   type SecretReference,
 } from "@t3tools/contracts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { OpenCodeSettings } from "@t3tools/provider-opencode/settings";
 import { PiDriver } from "@t3tools/provider-pi/server";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -685,7 +686,13 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
             }),
           },
         },
-      });
+      }).pipe(
+        // This test drives each probe explicitly, including the first one.
+        Effect.updateService(ProviderHost.ProviderHost, (host) => ({
+          ...host,
+          awaitServerReady: Effect.never,
+        })),
+      );
       const claude = yield* registry.getInstance(claudeId);
       expect(claude).toBeDefined();
 
