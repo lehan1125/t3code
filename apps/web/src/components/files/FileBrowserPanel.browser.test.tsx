@@ -48,7 +48,6 @@ vi.mock("~/state/queries", () => ({ useProjectPathSearch: () => pathSearch }));
 vi.mock("~/fileContextMenu", () => ({
   useFileContextMenu: () => ({ buildItems: () => [], activate: () => Promise.resolve() }),
 }));
-vi.mock("~/hooks/useWorkspaceMutationRefresh", () => ({ useWorkspaceMutationRefresh: () => {} }));
 
 function findTreeRow(path: string): HTMLElement | null {
   for (const host of document.querySelectorAll("*")) {
@@ -96,6 +95,34 @@ function withDirectoryListing(listing: readonly ProjectEntry[]): Disposable {
 }
 
 describe("FileBrowserPanel", () => {
+  it("refreshes listings and path search once when the checkout revision changes", async () => {
+    using listRefresh = vi.spyOn(directory, "refresh");
+    using searchRefresh = vi.spyOn(pathSearch, "refresh");
+    const panel = (revision: string | null) => (
+      <FileBrowserPanel
+        environmentId={EnvironmentId.make("env-files")}
+        cwd="/repo-checkout-refresh"
+        projectName="repo"
+        selectedPath="README.md"
+        selectedPathRevealId={0}
+        onOpenFile={() => {}}
+        workspaceMutationId={revision}
+      />
+    );
+    await using screen = await render(panel(null));
+    const search = page.getByRole("searchbox", { name: "Search repo files" });
+    await search.fill("READ");
+    listRefresh.mockClear();
+    searchRefresh.mockClear();
+    await screen.rerender(panel('["mutation",2]'));
+    expect(listRefresh).toHaveBeenCalledOnce();
+    expect(searchRefresh).toHaveBeenCalledOnce();
+    await screen.rerender(panel('["mutation",2]'));
+    expect(listRefresh).toHaveBeenCalledOnce();
+    expect(searchRefresh).toHaveBeenCalledOnce();
+    await expect.element(search).toHaveValue("read");
+  });
+
   it("copies with the pointer and returns to the row after keyboard dismissal", async () => {
     await using _screen = await render(
       <FileBrowserPanel

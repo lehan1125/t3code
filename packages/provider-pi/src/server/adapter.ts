@@ -106,6 +106,7 @@ const PiProviderCapabilitiesV2 = {
   runtimePolicy: { enforcement: "client-boundary" },
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
+    supportsResumeAcrossWorkspaceChange: true,
     supportsModelSwitchInSession: true,
     supportsProviderSwitchingViaHandoff: true,
     // Restart on mode changes so the permission hook retains one immutable lifetime policy.

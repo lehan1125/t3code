@@ -134,6 +134,7 @@ const isNativeTodoList = Schema.is(NativeTodoList);
 const OpenCode2ProviderCapabilities = {
   sessions: {
     supportsMultipleProviderThreadsPerSession: true,
+    supportsResumeAcrossWorkspaceChange: true,
     supportsModelSwitchInSession: true,
     supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: true,

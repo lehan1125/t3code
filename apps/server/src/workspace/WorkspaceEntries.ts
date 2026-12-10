@@ -29,6 +29,7 @@ import { isExplicitRelativePath, isWindowsAbsolutePath } from "@t3tools/shared/p
 import { normalizeSearchQuery } from "@t3tools/shared/searchRanking";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { findGitCheckout } from "../vcs/checkoutState.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
@@ -92,6 +93,7 @@ export const WorkspaceEntriesError = Schema.Union([
   WorkspacePaths.WorkspaceRootNotDirectoryError,
   WorkspaceSearchIndex.WorkspaceSearchIndexCreateFailed,
   WorkspaceSearchIndex.WorkspaceSearchIndexScanTimedOut,
+  WorkspaceSearchIndex.WorkspaceSearchIndexRefreshFailed,
   WorkspaceSearchIndex.WorkspaceSearchIndexSearchFailed,
 ]);
 export type WorkspaceEntriesError = typeof WorkspaceEntriesError.Type;
@@ -114,7 +116,10 @@ export class WorkspaceEntries extends Context.Service<
     readonly searchContents: (
       input: ProjectSearchContentsInput,
     ) => Effect.Effect<ProjectSearchContentsResult, WorkspaceEntriesError>;
-    readonly refresh: (cwd: string) => Effect.Effect<void>;
+    readonly refresh: (
+      cwd: string,
+      options?: { readonly checkoutOnly: boolean },
+    ) => Effect.Effect<void>;
   }
 >()("t3/workspace/WorkspaceEntries") {}
 
@@ -201,49 +206,91 @@ export const make = Effect.gen(function* () {
     lastSearchedAt.set(indexKey, now);
   };
 
+  const refreshIndex = Effect.fn("WorkspaceEntries.refreshIndex")(function* (
+    indexKey: string,
+    checkoutOnly: boolean,
+  ) {
+    if (!(yield* RcMap.has(workspaceSearchIndexes.rcMap, indexKey))) return;
+    const searchedAt = lastSearchedAt.get(indexKey);
+    if (
+      searchedAt === undefined ||
+      (yield* Clock.currentTimeMillis) - searchedAt >= indexIdleMillis
+    ) {
+      lastSearchedAt.delete(indexKey);
+      yield* workspaceSearchIndexes.invalidate(indexKey);
+      return;
+    }
+    yield* Effect.gen(function* () {
+      const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
+      yield* searchIndex.refresh(checkoutOnly);
+    }).pipe(Effect.provide(workspaceSearchIndexes.get(indexKey)));
+  });
+
+  const resolveCanonicalPath = (targetPath: string) =>
+    Effect.tryPromise({
+      try: () => NodeFSP.realpath(targetPath),
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => path.resolve(targetPath)));
+
   const refresh: WorkspaceEntries["Service"]["refresh"] = Effect.fn("WorkspaceEntries.refresh")(
-    function* (cwd) {
-      const normalizedCwd = yield* normalizeWorkspaceRoot(cwd).pipe(
-        Effect.orElseSucceed(() => cwd),
-      );
-      for (const variant of WorkspaceSearchIndex.WORKSPACE_SEARCH_INDEX_VARIANTS) {
-        const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, variant);
-        if (!(yield* RcMap.has(workspaceSearchIndexes.rcMap, indexKey))) {
-          continue;
-        }
-        const searchedAt = lastSearchedAt.get(indexKey) ?? 0;
-        if ((yield* Clock.currentTimeMillis) - searchedAt >= indexIdleMillis) {
-          lastSearchedAt.delete(indexKey);
-          yield* workspaceSearchIndexes.invalidate(indexKey);
-          continue;
-        }
-        const recoverRefreshFailure = Effect.fn("WorkspaceEntries.recoverRefreshFailure")(
-          function* (
-            cause:
-              | WorkspaceSearchIndex.WorkspaceSearchIndexCreateFailed
-              | WorkspaceSearchIndex.WorkspaceSearchIndexRefreshFailed,
-          ) {
-            yield* Effect.logWarning("Failed to refresh workspace search index", {
-              cwd,
-              variant,
-              cause,
-            });
-            yield* workspaceSearchIndexes.invalidate(indexKey);
-          },
-        );
-        yield* Effect.gen(function* () {
-          const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
-          yield* searchIndex.refresh();
-        }).pipe(
-          Effect.provide(workspaceSearchIndexes.get(indexKey)),
-          Effect.catchTags({
-            WorkspaceSearchIndexCreateFailed: recoverRefreshFailure,
-            WorkspaceSearchIndexRefreshFailed: recoverRefreshFailure,
+    function* (cwd, options) {
+      if (lastSearchedAt.size === 0) return;
+      const checkout = yield* Effect.tryPromise({
+        try: () => findGitCheckout(cwd),
+        catch: (cause) =>
+          new WorkspaceSearchIndex.WorkspaceSearchIndexRefreshFailed({
+            cwd,
+            reason: "Could not locate the Git checkout for index refresh.",
+            cause,
           }),
-        );
-      }
+      });
+      const root = checkout?.root ?? (yield* resolveCanonicalPath(cwd));
+      yield* Effect.forEach(
+        [...lastSearchedAt.keys()],
+        (key) =>
+          Effect.gen(function* () {
+            const keyCwd = WorkspaceSearchIndex.parseWorkspaceSearchIndexKey(key).cwd;
+            const canonicalKeyCwd = yield* resolveCanonicalPath(keyCwd);
+            const relative = path.relative(root, canonicalKeyCwd);
+            if (
+              relative === ".." ||
+              relative.startsWith(`..${path.sep}`) ||
+              path.isAbsolute(relative)
+            ) {
+              return;
+            }
+            const recoverRefreshFailure = (
+              cause:
+                | WorkspaceSearchIndex.WorkspaceSearchIndexCreateFailed
+                | WorkspaceSearchIndex.WorkspaceSearchIndexRefreshFailed,
+            ) =>
+              Effect.logWarning("Failed to refresh workspace search index", { cwd, cause }).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    lastSearchedAt.delete(key);
+                  }),
+                ),
+                Effect.andThen(workspaceSearchIndexes.invalidate(key)),
+              );
+            yield* refreshIndex(key, options?.checkoutOnly ?? false).pipe(
+              Effect.catchTags({
+                WorkspaceSearchIndexCreateFailed: recoverRefreshFailure,
+                WorkspaceSearchIndexRefreshFailed: recoverRefreshFailure,
+                WorkspaceSearchIndexScanTimedOut: (cause) =>
+                  Effect.logWarning("Failed to refresh workspace search index", { cwd, cause }),
+              }),
+            );
+          }),
+        { concurrency: "unbounded", discard: true },
+      );
     },
+    Effect.catch((cause) =>
+      Effect.logWarning("Failed to locate checkout for workspace index refresh", { cause }),
+    ),
   );
+
+  const ensurePathIndexFresh = (cwd: string) =>
+    refreshIndex(WorkspaceSearchIndex.workspaceSearchIndexKey(cwd, "paths"), true);
 
   const browse: WorkspaceEntries["Service"]["browse"] = Effect.fn("WorkspaceEntries.browse")(
     function* (input) {
@@ -423,6 +470,7 @@ export const make = Effect.gen(function* () {
     function* (input) {
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
       if (input.directoryPath !== undefined) {
+        yield* ensurePathIndexFresh(normalizedCwd);
         const directoryPath = input.directoryPath;
         const toError = (cause: unknown) =>
           new WorkspaceEntriesReadDirectoryError({
@@ -607,6 +655,7 @@ export const make = Effect.gen(function* () {
     "WorkspaceEntries.listIgnoredFiles",
   )(function* (input) {
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+    yield* ensurePathIndexFresh(normalizedCwd);
     // `--directory` reports a folder holding nothing but ignored files as one
     // `name/` entry, which is how `node_modules` and build output drop out.
     const result = yield* vcsProcess

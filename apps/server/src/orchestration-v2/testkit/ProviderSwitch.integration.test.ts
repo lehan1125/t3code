@@ -3977,6 +3977,203 @@ describe("orchestration v2 provider switching", () => {
     }),
   );
 
+  it.live.each(["direct", "queued", "legacy"] as const)(
+    "moves a %s conversation on the same provider with a fresh native thread and handoff",
+    (mode) =>
+      Effect.gen(function* () {
+        const originalCwd = yield* checkpointWorkspace(`workspace-move-${mode}-original`);
+        const targetCwd = yield* checkpointWorkspace(`workspace-move-${mode}-target`);
+        const initialWorktreePath = mode === "queued" ? null : originalCwd;
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const generation = yield* Ref.make(0);
+        const firstStarted = yield* Deferred.make<void>();
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: { 1: "Initial answer", 2: "Moved answer" },
+            capturedTurns,
+            nativeThreadGeneration: generation,
+            ...(mode === "queued" ? { holdFirstTurn: firstStarted } : {}),
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const dispatch = (ordinal: number, queue = false) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`command:workspace-move:${ordinal}`),
+              threadId,
+              messageId: MessageId.make(`message:workspace-move:${ordinal}`),
+              createdBy: "user",
+              creationSource: "web",
+              text:
+                ordinal === 1
+                  ? "Remember the original workspace context."
+                  : "Continue after moving.",
+              attachments: [],
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              dispatchMode: { type: queue ? "queue_after_active" : "start_immediately" },
+            });
+          const waitForCompletion = (ordinal: number) =>
+            orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.threadId === threadId &&
+                  event.payload.ordinal === ordinal &&
+                  event.payload.status === "completed",
+              ),
+              Stream.runHead,
+              Effect.andThen(worker.drain()),
+            );
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("command:workspace-move:create"),
+            threadId,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: "Workspace move",
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: initialWorktreePath,
+          });
+          yield* dispatch(1);
+          if (mode === "queued") {
+            yield* Deferred.await(firstStarted);
+            yield* dispatch(2, true);
+          } else {
+            yield* waitForCompletion(1);
+          }
+          const beforeMove = yield* orchestrator.getThreadProjection(threadId);
+          const original = beforeMove.providerThreads.find(
+            (providerThread) => providerThread.id === beforeMove.runs[0]?.providerThreadId,
+          )!;
+          assert.isString(original.workspaceCwd);
+          if (initialWorktreePath !== null)
+            assert.equal(original.workspaceCwd, initialWorktreePath);
+          const now = yield* DateTime.now;
+          if (mode === "direct") {
+            const { workspaceCwd: _workspace, ...providerUpdate } = original;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("event:workspace-move:provider-update-without-cwd"),
+                  type: "provider-thread.updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: providerUpdate,
+                },
+              ],
+            });
+            const afterProviderUpdate = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(
+              afterProviderUpdate.providerThreads.find(({ id }) => id === original.id)
+                ?.workspaceCwd,
+              original.workspaceCwd,
+            );
+          }
+          if (mode === "legacy") {
+            const session = beforeMove.providerSessions.find(
+              ({ id }) => id === original.providerSessionId,
+            )!;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("event:workspace-move:legacy-provider-thread"),
+                  type: "provider-thread.updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: { ...original, workspaceCwd: null },
+                },
+                {
+                  id: EventId.make("event:workspace-move:legacy-provider-session"),
+                  type: "provider-session.updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: { ...session, cwd: targetCwd },
+                },
+                {
+                  id: EventId.make("event:workspace-move:legacy-metadata"),
+                  type: "thread.metadata-updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: { ...beforeMove.thread, worktreePath: targetCwd },
+                },
+              ],
+            });
+          } else {
+            yield* orchestrator.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make("command:workspace-move:move"),
+              threadId,
+              worktreePath: mode === "queued" ? targetCwd : null,
+              expectedWorktreePath: initialWorktreePath,
+            });
+          }
+          if (mode === "queued") {
+            assert.equal(beforeMove.runs[1]?.status, "queued");
+            const first = beforeMove.runs[0]!;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("event:workspace-move:first-complete"),
+                  type: "run.updated",
+                  threadId,
+                  runId: first.id,
+                  occurredAt: now,
+                  payload: { ...first, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* orchestrator.resumeQueuedRuns;
+          } else {
+            yield* dispatch(2);
+          }
+          yield* waitForCompletion(2);
+          const afterMove = yield* orchestrator.getThreadProjection(threadId);
+          const movedRun = afterMove.runs[1]!;
+          const moved = afterMove.providerThreads.find(
+            ({ id }) => id === movedRun.providerThreadId,
+          )!;
+          const handoff = afterMove.contextHandoffs.find(
+            ({ id }) => id === movedRun.contextHandoffId,
+          );
+          assert.equal(afterMove.thread.worktreePath, mode === "direct" ? null : targetCwd);
+          const scope = afterMove.checkpointScopes.find(({ runId }) => runId === movedRun.id);
+          assert.equal(moved.workspaceCwd, scope?.cwd);
+          assert.notEqual(moved.workspaceCwd, original.workspaceCwd);
+          if (mode !== "direct") assert.equal(moved.workspaceCwd, targetCwd);
+          assert.notEqual(moved.id, original.id);
+          assert.isString(moved.nativeThreadRef?.nativeId);
+          assert.notEqual(moved.nativeThreadRef?.nativeId, original.nativeThreadRef?.nativeId);
+          assert.deepEqual(handoff?.fromProviderThreadIds, [original.id]);
+          assert.deepEqual(handoff?.coveredRunOrdinals, { from: 1, to: 1 });
+          assert.equal(
+            afterMove.contextTransfers.some(
+              (transfer) =>
+                transfer.type === "provider_handoff" && transfer.targetRunId === movedRun.id,
+            ),
+            true,
+          );
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: `workspace-move-${mode}` },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
+  );
+
   it.live("resumes a queued account switch without requiring a portable handoff", () =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("queued-account-switch");

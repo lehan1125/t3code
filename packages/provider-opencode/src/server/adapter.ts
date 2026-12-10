@@ -118,6 +118,7 @@ const OpenCodeProviderCapabilitiesV2 = {
   sessions: {
     // The directory-bound client/server is not safe for cross-thread pooling.
     supportsMultipleProviderThreadsPerSession: false,
+    supportsResumeAcrossWorkspaceChange: false,
     supportsModelSwitchInSession: true,
     supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: false,

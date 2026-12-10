@@ -301,6 +301,7 @@ export type OrchestrationV2ContextTransfer = typeof OrchestrationV2ContextTransf
 
 export const OrchestrationV2SessionCapabilities = Schema.Struct({
   supportsMultipleProviderThreadsPerSession: Schema.Boolean,
+  supportsResumeAcrossWorkspaceChange: Schema.optional(Schema.Boolean),
   supportsModelSwitchInSession: Schema.Boolean,
   supportsProviderSwitchingViaHandoff: Schema.Boolean,
   supportsRuntimeModeSwitchInSession: Schema.Boolean,
@@ -1268,6 +1269,7 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   providerSessionId: Schema.NullOr(ProviderSessionId),
   appThreadId: Schema.NullOr(ThreadId),
   ownerNodeId: Schema.NullOr(NodeId),
+  workspaceCwd: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   nativeThreadRef: Schema.NullOr(OrchestrationV2ProviderRef),
   nativeConversationHeadRef: Schema.NullOr(OrchestrationV2ProviderRef),
   status: Schema.Literals(["not_loaded", "idle", "active", "archived", "closed", "error"]),

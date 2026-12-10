@@ -111,6 +111,7 @@ const MuseProviderCapabilitiesV2 = {
   runtimePolicy: { enforcement: "native" },
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
+    supportsResumeAcrossWorkspaceChange: false,
     supportsModelSwitchInSession: true,
     supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: false,

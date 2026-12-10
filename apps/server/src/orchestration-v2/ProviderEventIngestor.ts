@@ -536,11 +536,12 @@ export const layer: Layer.Layer<
                 }),
               ];
             case "provider_thread.updated": {
-              const threadId = input.event.providerThread.appThreadId ?? input.threadId;
+              const { workspaceCwd: _workspaceCwd, ...providerThread } = input.event.providerThread;
+              const threadId = providerThread.appThreadId ?? input.threadId;
               const updated = yield* makeDomainEvent(input, {
                 type: "provider-thread.updated",
                 threadId,
-                payload: input.event.providerThread,
+                payload: providerThread,
               });
               return input.event.retainedNativeTurnIds === undefined
                 ? [updated]

@@ -348,6 +348,7 @@ const CODEX_CLIENT_CAPABILITIES = {
 export const CodexProviderCapabilitiesV2 = {
   sessions: {
     supportsMultipleProviderThreadsPerSession: true,
+    supportsResumeAcrossWorkspaceChange: true,
     supportsModelSwitchInSession: true,
     supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: true,

@@ -1,3 +1,7 @@
+import { deriveWorkspaceMutationId } from "@t3tools/client-runtime/state/threads";
+import { useQuietThreadVisibleTurnItems, useThreadCheckpointSummaries } from "~/state/entities";
+import { useAtomValue } from "@effect/atom-react";
+import { chatGitStatusAtom, vcsEnvironment } from "~/state/vcs";
 import { Spinner } from "~/components/ui/spinner";
 import { AuthFilesystemReadScope, type ProjectContentMatch } from "@t3tools/contracts";
 
@@ -118,6 +122,29 @@ function OpenContentSearchDialog(props: {
 
   const [visibleCount, setVisibleCount] = useState(VISIBLE_MATCH_WINDOW);
 
+  // Keep the live VCS status stream active while the search dialog is open.
+  useAtomValue(
+    chatGitStatusAtom(
+      vcsEnvironment.status({
+        environmentId: target.environmentId,
+        input: { cwd: target.cwd },
+      }),
+    ),
+  );
+  const checkoutGeneration = useAtomValue(
+    vcsEnvironment.checkoutGeneration({
+      environmentId: target.environmentId,
+      cwd: target.cwd,
+    }),
+  );
+  const turnItems = useQuietThreadVisibleTurnItems(target.threadRef);
+  const checkpointSummaries = useThreadCheckpointSummaries(target.threadRef);
+  const mutationId = deriveWorkspaceMutationId(
+    turnItems,
+    checkpointSummaries.at(-1)?.completedAt ?? null,
+  );
+  const workspaceRevision =
+    checkoutGeneration === 0 ? mutationId : JSON.stringify([mutationId, checkoutGeneration]);
   const search = useProjectContentSearch(
     {
       environmentId: target.environmentId,
@@ -126,6 +153,7 @@ function OpenContentSearchDialog(props: {
       caseSensitive,
       wholeWord,
       useRegex,
+      workspaceRevision,
     },
     messages,
   );

@@ -810,6 +810,10 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     targetInstanceId?: ProviderInstanceId,
   ) => Effect.Effect<ProjectionThreadProviderContext, ProjectionStoreV2Error>;
+  readonly getProviderThreadInitialWorkspace: (
+    threadId: ThreadId,
+    providerThreadId: ProviderThreadId,
+  ) => Effect.Effect<string | undefined, ProjectionStoreV2Error>;
   readonly getRuntimeResponseContext: (
     threadId: ThreadId,
     requestId: RuntimeRequestId,
@@ -1169,26 +1173,28 @@ export function applyToProjection(
           (session) => session.id !== event.payload.providerSessionId,
         ),
       };
-    case "provider-thread.updated":
+    case "provider-thread.updated": {
+      const previous = base.providerThreads.find((thread) => thread.id === event.payload.id);
+      const nextPayload =
+        event.payload.workspaceCwd === undefined && previous?.workspaceCwd !== undefined
+          ? { ...event.payload, workspaceCwd: previous.workspaceCwd }
+          : event.payload;
       return {
         ...base,
         thread:
-          event.payload.appThreadId === base.thread.id &&
-          !isQueuedProviderThreadPlaceholder(event.payload)
+          nextPayload.appThreadId === base.thread.id &&
+          !isQueuedProviderThreadPlaceholder(nextPayload)
             ? {
                 ...base.thread,
-                activeProviderThreadId: event.payload.id,
+                activeProviderThreadId: nextPayload.id,
               }
             : base.thread,
         providerThreads: upsertById(
           base.providerThreads,
-          attributePendingBackgroundTasks(
-            event.payload,
-            base.providerThreads.find((thread) => thread.id === event.payload.id),
-            event.runId,
-          ),
+          attributePendingBackgroundTasks(nextPayload, previous, event.runId),
         ),
       };
+    }
     case "provider-turn.updated":
       return {
         ...base,
@@ -2993,7 +2999,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 first_run_ordinal = excluded.first_run_ordinal,
                 last_run_ordinal = excluded.last_run_ordinal,
                 updated_at = excluded.updated_at,
-                payload_json = excluded.payload_json
+                payload_json = CASE
+                  WHEN json_type(excluded.payload_json, '$.workspaceCwd') IS NULL
+                    AND json_type(orchestration_v2_projection_provider_threads.payload_json, '$.workspaceCwd') = 'text'
+                  THEN json_set(
+                    excluded.payload_json,
+                    '$.workspaceCwd',
+                    json_extract(orchestration_v2_projection_provider_threads.payload_json, '$.workspaceCwd')
+                  )
+                  ELSE excluded.payload_json
+                END
             `;
               if (
                 event.payload.appThreadId !== null &&
@@ -6300,16 +6315,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE binding.thread_id = ${threadId}
           ORDER BY session.updated_at ASC, session.provider_session_id ASC
         `;
-            const threadRows =
-              targetInstanceId === undefined
-                ? []
-                : yield* sql<PayloadRow>`
+            const threadRows = yield* sql<PayloadRow>`
           SELECT payload_json FROM orchestration_v2_projection_provider_threads
           WHERE provider_thread_id = ${thread.activeProviderThreadId}
              OR provider_thread_id = (
                SELECT provider_thread_id FROM orchestration_v2_projection_provider_threads
                WHERE thread_id = ${threadId} AND owner_node_id IS NULL
-                 AND provider_instance_id = ${targetInstanceId}
+                 AND provider_instance_id = ${targetInstanceId ?? null}
                ORDER BY updated_at DESC, provider_thread_id ASC LIMIT 1
              )
           ORDER BY updated_at ASC, provider_thread_id ASC
@@ -6325,6 +6337,43 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           }),
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
+
+    const getProviderThreadInitialWorkspace: ProjectionStoreV2Shape["getProviderThreadInitialWorkspace"] =
+      (threadId, providerThreadId) =>
+        sql<{ readonly cwd: string | null }>`
+          SELECT COALESCE(
+            (
+              SELECT json_extract(scope.payload_json, '$.cwd')
+              FROM orchestration_v2_projection_checkpoint_scopes AS scope
+              JOIN orchestration_v2_projection_runs AS run ON run.run_id = scope.run_id
+              WHERE scope.thread_id = ${threadId} AND scope.provider_thread_id = ${providerThreadId}
+                AND scope.kind = 'root_run' AND json_extract(run.payload_json, '$.startedAt') IS NOT NULL
+              ORDER BY run.ordinal ASC LIMIT 1
+            ),
+            (
+              SELECT json_extract(session.payload_json, '$.cwd')
+              FROM orchestration_events AS session
+              WHERE session.stream_id = ${threadId}
+                AND session.aggregate_kind = 'thread' AND session.application_event_version = 2
+                AND session.event_type = 'provider-session.updated'
+                AND json_extract(session.payload_json, '$.id') = (
+                  SELECT json_extract(native.payload_json, '$.providerSessionId')
+                  FROM orchestration_events AS native
+                  WHERE native.stream_id = ${threadId}
+                    AND native.aggregate_kind = 'thread' AND native.application_event_version = 2
+                    AND native.event_type = 'provider-thread.updated'
+                    AND json_extract(native.payload_json, '$.id') = ${providerThreadId}
+                    AND json_extract(native.payload_json, '$.nativeThreadRef') IS NOT NULL
+                    AND json_extract(native.payload_json, '$.providerSessionId') IS NOT NULL
+                  ORDER BY native.sequence ASC LIMIT 1
+                )
+              ORDER BY session.sequence ASC LIMIT 1
+            )
+          ) AS cwd
+        `.pipe(
+          Effect.map((rows) => rows[0]?.cwd ?? undefined),
+          Effect.mapError(controlReadError(threadId)),
+        );
 
     const getRuntimeResponseContext: ProjectionStoreV2Shape["getRuntimeResponseContext"] = (
       threadId,
@@ -10016,6 +10065,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
       getRunningTurnContext: readOnReader(getRunningTurnContext),
       getThreadProviderContext: readOnReader(getThreadProviderContext),
+      getProviderThreadInitialWorkspace: readOnReader(getProviderThreadInitialWorkspace),
       getRuntimeResponseContext: readOnReader(getRuntimeResponseContext),
       getCheckpointContext: readOnReader(getCheckpointContext),
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),

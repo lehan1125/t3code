@@ -659,6 +659,7 @@ function projectEntriesFailureContext(error: WorkspaceEntries.WorkspaceEntriesEr
         normalizedCwd: error.cwd,
         timeout: error.timeout,
       };
+    case "WorkspaceSearchIndexRefreshFailed":
     case "WorkspaceSearchIndexSearchFailed":
       return {
         failure: "search_index_search_failed",
@@ -1988,6 +1989,11 @@ export const layerWsRpc = (
         vcsStatusBroadcaster
           .refreshStatus(cwd)
           .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid);
+
+      const refreshCheckout = (cwd: string) =>
+        workspaceEntries
+          .refresh(cwd, { checkoutOnly: true })
+          .pipe(Effect.andThen(vcsStatusBroadcaster.refreshAfterCheckout(cwd)));
 
       const getOrchestrationV2ArchivedShellSnapshot = Effect.gen(function* () {
         const { threads, projects, snapshotSequence } = yield* loadShellSnapshotParts({
@@ -3337,12 +3343,11 @@ export const layerWsRpc = (
         [WS_METHODS.vcsRefreshStatus]: (input) =>
           vcsStatusBroadcaster.refreshStatus(input.cwd, { localOnly: input.localOnly ?? false }),
         [WS_METHODS.vcsPull]: (input) =>
-          gitWorkflow.pullCurrentBranch(input.cwd).pipe(
-            Effect.matchCauseEffect({
-              onFailure: (cause) => Effect.failCause(cause),
-              onSuccess: (result) =>
-                refreshGitStatus(input.cwd).pipe(Effect.ignore({ log: true }), Effect.as(result)),
-            }),
+          assertCheckoutIdle("GitWorkflowService.pullCurrentBranch", input.cwd).pipe(
+            Effect.andThen(gitWorkflow.pullCurrentBranch(input.cwd)),
+            Effect.tap((result) =>
+              result.status === "pulled" ? refreshCheckout(input.cwd) : refreshGitStatus(input.cwd),
+            ),
           ),
         [WS_METHODS.gitRunStackedAction]: (input) =>
           Stream.callback<GitActionProgressEvent, GitManagerServiceError>((queue) =>
@@ -3452,15 +3457,13 @@ export const layerWsRpc = (
           ).pipe(
             Effect.andThen(gitWorkflow.createRef(input)),
             Effect.tap(() =>
-              input.switchRef
-                ? vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)
-                : refreshGitStatus(input.cwd),
+              input.switchRef ? refreshCheckout(input.cwd) : refreshGitStatus(input.cwd),
             ),
           ),
         [WS_METHODS.vcsSwitchRef]: (input) =>
           assertCheckoutIdle("GitWorkflowService.switchRef", input.cwd).pipe(
             Effect.andThen(gitWorkflow.switchRef(input)),
-            Effect.tap(() => vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)),
+            Effect.tap(() => refreshCheckout(input.cwd)),
           ),
         [WS_METHODS.vcsInit]: (input) =>
           vcsProvisioning.initRepository(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),

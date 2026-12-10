@@ -14,6 +14,7 @@ import { vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { findGitCheckout } from "../vcs/checkoutState.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 
@@ -450,6 +451,99 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
   });
 
   describe("search", () => {
+    it.effect(
+      "rescans cached worktree indexes when HEAD or index changes without a subscriber",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTempDir({ git: true });
+          const parent = yield* makeTempDir();
+          const path = yield* Path.Path;
+          const worktree = path.join(parent, "linked");
+          const commit = (title: string) =>
+            git(cwd, [
+              "-c",
+              "user.name=Test",
+              "-c",
+              "user.email=test@example.invalid",
+              "commit",
+              "-am",
+              title,
+            ]);
+          yield* writeTextFile(cwd, ".gitignore", "");
+          yield* writeTextFile(cwd, "nested/old.txt", "old");
+          yield* git(cwd, ["add", "."]);
+          yield* commit("old checkout");
+          const old = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* git(cwd, ["mv", "nested/old.txt", "nested/new.txt"]);
+          yield* writeTextFile(cwd, ".gitignore", "nested/generated.txt\n");
+          yield* commit("new checkout");
+          yield* git(cwd, ["worktree", "add", "--detach", worktree, old]);
+          yield* writeTextFile(worktree, "nested/generated.txt", "generated");
+          const indexes = yield* WorkspaceEntries.WorkspaceEntries;
+          const nested = path.join(worktree, "nested");
+          const lookup = (root: string, query: string) =>
+            indexes.search({ cwd: root, query, limit: 10 });
+          expect((yield* lookup(worktree, "old.txt")).entries.map(({ path }) => path)).toContain(
+            "nested/old.txt",
+          );
+          expect(
+            (yield* lookup(nested, "generated.txt")).entries.map(({ path }) => path),
+          ).toContain("generated.txt");
+
+          const next = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* git(worktree, ["reset", "--hard", next]);
+          expect((yield* lookup(nested, "generated.txt")).entries).toEqual([]);
+          expect(
+            (yield* indexes.listIgnoredFiles({ cwd: nested })).files.map(({ path }) => path),
+          ).toContain("generated.txt");
+          expect(
+            (yield* indexes.list({ cwd: worktree })).entries.map(({ path }) => path),
+          ).toContain("nested/new.txt");
+          expect(
+            (yield* lookup(worktree, "old.txt")).entries.map(({ path }) => path),
+          ).not.toContain("nested/old.txt");
+
+          yield* git(worktree, ["add", "-f", "nested/generated.txt"]);
+          expect(
+            (yield* lookup(nested, "generated.txt")).entries.map(({ path }) => path),
+          ).toContain("generated.txt");
+        }),
+    );
+
+    it.effect("refreshes every cached cwd in the checkout and shares concurrent rescans", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir({ git: true });
+        const path = yield* Path.Path;
+        yield* writeTextFile(cwd, "nested/first.txt", "first");
+        const nested = path.join(cwd, "nested");
+        const createFinder = FileFinder.create.bind(FileFinder);
+        const rescans: string[] = [];
+        vi.spyOn(FileFinder, "create").mockImplementation((options) => {
+          const created = createFinder(options);
+          if (created.ok) {
+            const scan = created.value.scanFilesAsync.bind(created.value);
+            vi.spyOn(created.value, "scanFilesAsync").mockImplementation(async () => {
+              rescans.push(options.basePath);
+              return scan();
+            });
+          }
+          return created;
+        });
+        const indexes = yield* WorkspaceEntries.WorkspaceEntries;
+        yield* indexes.search({ cwd, query: "first", limit: 10 });
+        yield* indexes.search({ cwd: nested, query: "first", limit: 10 });
+        yield* git(cwd, ["add", "nested/first.txt"]);
+        yield* Effect.all(
+          [
+            indexes.refresh(cwd, { checkoutOnly: true }),
+            indexes.refresh(nested, { checkoutOnly: true }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(rescans.toSorted()).toEqual([cwd, nested].toSorted());
+      }),
+    );
+
     it.effect("applies the file filter before limiting search results", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-file-limit-" });
@@ -748,6 +842,90 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
 
         expect({ rescans, destroyed }).toEqual({ rescans: 2, destroyed: 1 });
       }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect("parses CRLF linked worktree .git files without trailing carriage return", () =>
+      Effect.gen(function* () {
+        const root = yield* makeTempDir({ prefix: "t3code-checkout-crlf-" });
+        const path = yield* Path.Path;
+        const gitDir = path.join(root, "main.git", "worktrees", "wt");
+        const worktree = path.join(root, "wt");
+        yield* writeTextFile(gitDir, "HEAD", "ref: refs/heads/main\n");
+        yield* writeTextFile(worktree, ".git", `gitdir: ${gitDir}\r\n`);
+        const checkout = yield* Effect.promise(() => findGitCheckout(worktree));
+        expect(checkout?.gitDir).toBe(yield* Effect.promise(() => NodeFSP.realpath(gitDir)));
+      }),
+    );
+
+    it.effect("refreshes a cached index opened through a symlinked workspace root", () =>
+      Effect.gen(function* () {
+        const realRepo = yield* makeTempDir({
+          prefix: "t3code-workspace-symlink-real-",
+          git: true,
+        });
+        const linkParent = yield* makeTempDir({ prefix: "t3code-workspace-symlink-link-" });
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const linkedRepo = path.join(linkParent, "linked-repo");
+        yield* writeTextFile(realRepo, "before.ts", "export const a = 1;\n");
+        yield* git(realRepo, ["add", "."]);
+        yield* git(realRepo, [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "commit",
+          "-m",
+          "initial",
+        ]);
+        yield* fs.symlink(realRepo, linkedRepo);
+
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const before = yield* searchWorkspaceEntries({
+          cwd: linkedRepo,
+          query: "before",
+          limit: 10,
+        });
+        expect(before.entries.map((entry) => entry.path)).toEqual(["before.ts"]);
+
+        yield* writeTextFile(realRepo, "after.ts", "export const b = 2;\n");
+        yield* workspaceEntries.refresh(realRepo);
+        const after = yield* searchWorkspaceEntries({
+          cwd: linkedRepo,
+          query: "after",
+          limit: 10,
+        });
+        expect(after.entries.map((entry) => entry.path)).toEqual(["after.ts"]);
+      }),
+    );
+
+    it.effect("evicts a broken index when refresh fails so the next search rebuilds it", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir({ prefix: "t3code-workspace-refresh-evict-" });
+        yield* writeTextFile(cwd, "src/index.ts");
+        let finders = 0;
+        let failFirstRefresh = true;
+        const createFinder = FileFinder.create.bind(FileFinder);
+        vi.spyOn(FileFinder, "create").mockImplementation((options) => {
+          const created = createFinder(options);
+          if (created.ok) {
+            finders += 1;
+            const finder = created.value;
+            const scanFilesAsync = finder.scanFilesAsync.bind(finder);
+            finder.scanFilesAsync = () =>
+              failFirstRefresh
+                ? ((failFirstRefresh = false), Promise.resolve({ ok: false, error: "scan failed" }))
+                : scanFilesAsync();
+          }
+          return created;
+        });
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        yield* searchWorkspaceEntries({ cwd, query: "index", limit: 10 });
+        expect(finders).toBe(1);
+        yield* workspaceEntries.refresh(cwd);
+        yield* searchWorkspaceEntries({ cwd, query: "index", limit: 10 });
+        expect(finders).toBe(2);
+      }),
     );
   });
 

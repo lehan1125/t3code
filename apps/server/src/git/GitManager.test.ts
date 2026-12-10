@@ -1,3 +1,4 @@
+import { WorkspaceEntries } from "../workspace/WorkspaceEntries.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import { type PullRequestActionInput, SourceControlProviderKind } from "@t3tools/contracts";
@@ -832,6 +833,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         const { manager } = yield* makeManager({ providerScenario });
         const context = yield* Layer.build(
           VcsStatusBroadcaster.layer.pipe(
+            Layer.provide(Layer.mock(WorkspaceEntries)({ refresh: () => Effect.void })),
             Layer.provide(
               GitWorkflowService.layer.pipe(
                 Layer.provide(Layer.succeed(GitManager.GitManager, manager)),

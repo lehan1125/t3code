@@ -15,6 +15,7 @@ export function useWorkspaceFileAssetUrlState(props: {
   readonly relativePath: string | null;
   readonly threadId: ThreadId | null;
   readonly draftCwd?: string | null;
+  readonly revision?: string | null;
 }) {
   const absolutePath =
     props.cwd !== null && props.relativePath !== null
@@ -40,7 +41,7 @@ export function useWorkspaceFileAssetUrlState(props: {
     if (draftCwd === null) return null;
     return { _tag: "draft-workspace-file", cwd: draftCwd, path: relativePath };
   }, [absolutePath, relativePath, props.threadId, draftCwd]);
-  const state = useAssetUrlState(props.environmentId, resource);
+  const state = useAssetUrlState(props.environmentId, resource, props.revision);
   const refresh = useRefreshAssetUrl(props.environmentId, resource);
   return { ...state, resource, refresh };
 }

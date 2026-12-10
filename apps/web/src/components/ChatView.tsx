@@ -1803,6 +1803,15 @@ export default function ChatView(props: ChatViewProps) {
     ),
     refresh: useEnvironmentQueryRefresh(gitStatusAtom).refresh,
   };
+  const checkoutGeneration = useAtomValue(
+    vcsEnvironment.checkoutGeneration(
+      gitStatusCwd === null ? null : { environmentId, cwd: gitStatusCwd },
+    ),
+  );
+  const filesWorkspaceRevision =
+    checkoutGeneration === 0
+      ? workspaceMutationId
+      : JSON.stringify([workspaceMutationId, checkoutGeneration]);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const backgroundThread = use(BackgroundThreadContext);
   const scriptKeybindings =
@@ -3459,6 +3468,7 @@ export default function ChatView(props: ChatViewProps) {
       keybindings={keybindings}
       configuredPreviewUrls={configuredPreviewUrls}
       workspaceMutationId={workspaceMutationId}
+      filesWorkspaceRevision={filesWorkspaceRevision}
       workspaceRevision={workspaceRevision.revision}
       getShortcutContext={getShortcutContextStable}
       onSendAnnotation={sendPreviewAnnotationStable}
@@ -3666,7 +3676,7 @@ export default function ChatView(props: ChatViewProps) {
               {...conversationArea}
               className="relative flex min-h-0 flex-1 flex-col bg-background"
             >
-              <WorkspaceMutationIdContext value={workspaceMutationId}>
+              <WorkspaceMutationIdContext value={filesWorkspaceRevision}>
                 <ThreadTimeline
                   pendingApprovals={pendingApprovals}
                   heldApprovalRequestIds={heldApprovalRequestIds}

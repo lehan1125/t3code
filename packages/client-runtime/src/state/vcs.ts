@@ -1,3 +1,4 @@
+import type { InvalidateWorkspaceFiles } from "./projectCommands.ts";
 import {
   type EnvironmentId,
   type VcsListRefsInput,
@@ -45,6 +46,13 @@ import {
 
 // Share freshness across search and pagination keys, but keep it local to this registry.
 const serverRefsRevisionAtom = Atom.family((_key: string) => Atom.make(0).pipe(Atom.keepAlive));
+const ZERO_CHECKOUT_GENERATION_ATOM = Atom.make(0);
+const checkoutGenerationAtom = Atom.family((_key: string) => Atom.make(0).pipe(Atom.keepAlive));
+const observedCheckoutRevisions = new WeakMap<AtomRegistry.AtomRegistry, Map<string, number>>();
+
+function checkoutRevisionKey(environmentId: EnvironmentId, cwd: string): string {
+  return `${environmentId}\u0000${cwd}`;
+}
 
 const OFFLINE_BRANCH_LIST_LIMIT = 100;
 const VCS_REFS_IDLE_TTL_MS = 30_000;
@@ -260,6 +268,7 @@ function cachedVcsRefsChanges(
 
 export function createVcsEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | Persistence.EnvironmentCacheStore | R, E>,
+  invalidateWorkspace?: InvalidateWorkspaceFiles,
 ) {
   /**
    * One flat family on purpose: families hold entries via WeakRef, so a nested
@@ -328,10 +337,16 @@ export function createVcsEnvironmentAtoms<R, E>(
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
     }),
+    checkoutGeneration: (
+      target: { readonly environmentId: EnvironmentId; readonly cwd: string } | null,
+    ) =>
+      target === null
+        ? ZERO_CHECKOUT_GENERATION_ATOM
+        : checkoutGenerationAtom(checkoutRevisionKey(target.environmentId, target.cwd)),
     status: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:vcs:status",
       idleTtlMs: VCS_STATUS_IDLE_TTL_MS,
-      subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.subscribeVcsStatus>) =>
+      subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.subscribeVcsStatus>, target) =>
         subscribe(WS_METHODS.subscribeVcsStatus, input).pipe(
           Stream.mapAccum(
             () => null as VcsStatusResult | null,
@@ -340,6 +355,21 @@ export function createVcsEnvironmentAtoms<R, E>(
               return [next, [next]] as const;
             },
           ),
+          Stream.tap((next) => {
+            if (next.checkoutRevision === undefined) return Effect.void;
+            const key = checkoutRevisionKey(target.environmentId, input.cwd);
+            let revisions = observedCheckoutRevisions.get(target.registry);
+            if (revisions === undefined) {
+              revisions = new Map();
+              observedCheckoutRevisions.set(target.registry, revisions);
+            }
+            const previous = revisions.get(key);
+            revisions.set(key, next.checkoutRevision);
+            if (previous === undefined || previous === next.checkoutRevision) return Effect.void;
+            const generation = checkoutGenerationAtom(key);
+            target.registry.set(generation, target.registry.get(generation) + 1);
+            return invalidateWorkspace?.({ ...target, input }, target.registry) ?? Effect.void;
+          }),
         ),
     }),
     pull: createEnvironmentRpcCommand(runtime, {
@@ -347,6 +377,12 @@ export function createVcsEnvironmentAtoms<R, E>(
       tag: WS_METHODS.vcsPull,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
+      execute: (input, registry, environmentId) =>
+        requestGuarded(WS_METHODS.vcsPull, input).pipe(
+          Effect.tap(
+            () => invalidateWorkspace?.({ environmentId, input }, registry) ?? Effect.void,
+          ),
+        ),
       onSettled: invalidateRefs,
     }),
     refreshStatus: createEnvironmentRpcCommand(runtime, {
@@ -393,6 +429,14 @@ export function createVcsEnvironmentAtoms<R, E>(
       tag: WS_METHODS.vcsCreateRef,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
+      execute: (input, registry, environmentId) =>
+        requestGuarded(WS_METHODS.vcsCreateRef, input).pipe(
+          Effect.tap(() =>
+            input.switchRef
+              ? (invalidateWorkspace?.({ environmentId, input }, registry) ?? Effect.void)
+              : Effect.void,
+          ),
+        ),
       onSettled: invalidateRefs,
     }),
     switchRef: createEnvironmentRpcCommand(runtime, {
@@ -400,6 +444,12 @@ export function createVcsEnvironmentAtoms<R, E>(
       tag: WS_METHODS.vcsSwitchRef,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
+      execute: (input, registry, environmentId) =>
+        requestGuarded(WS_METHODS.vcsSwitchRef, input).pipe(
+          Effect.tap(
+            () => invalidateWorkspace?.({ environmentId, input }, registry) ?? Effect.void,
+          ),
+        ),
       onSettled: invalidateRefs,
     }),
     init: createEnvironmentRpcCommand(runtime, {

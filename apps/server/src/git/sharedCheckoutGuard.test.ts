@@ -1,7 +1,9 @@
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -69,6 +71,7 @@ describe("assertCheckoutIdle", () => {
     readonly failWorktreeLookup?: boolean;
   }) =>
     Layer.mergeAll(
+      Path.layer,
       Layer.mock(GitWorkflowService.GitWorkflowService)({
         repositoryRoot: (cwd) =>
           Effect.succeed(cwd.startsWith("/repo/child") ? "/repo/child" : input.repositoryRoot),
@@ -154,6 +157,18 @@ describe("assertCheckoutIdle", () => {
     }),
   );
 
+  it.effect("refuses a pull if it cannot verify the checkout is idle", () =>
+    Effect.gen(function* () {
+      const error = yield* assertCheckoutIdle("GitWorkflowService.pullCurrentBranch", "/repo").pipe(
+        Effect.flip,
+        Effect.provide(
+          guardLayer({ repositoryRoot: "/repo", threads: [], failWorktreeLookup: true }),
+        ),
+      );
+      expect(error.detail).toContain("Could not check whether the checkout is idle");
+    }),
+  );
+
   it.effect("allows a switch when no thread is working", () =>
     assertCheckoutIdle("test", "/repo").pipe(
       Effect.provide(
@@ -163,5 +178,36 @@ describe("assertCheckoutIdle", () => {
         }),
       ),
     ),
+  );
+
+  it.effect("finds busy threads in a symlinked project workspace root", () =>
+    Effect.gen(function* () {
+      const symlinkLayer = Layer.mergeAll(
+        Path.layer,
+        FileSystem.layerNoop({
+          realPath: (target) => Effect.succeed(target === "/link/repo" ? "/real/repo" : target),
+        }),
+        Layer.mock(GitWorkflowService.GitWorkflowService)({
+          repositoryRoot: () => Effect.succeed("/real/repo"),
+        }),
+        Layer.mock(ProjectService.ProjectService)({
+          snapshot: Effect.succeed({
+            projects: [{ id: projectId, workspaceRoot: "/link/repo" }],
+          } as never),
+        }),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getShellSnapshot: (options) =>
+            Effect.succeed({
+              threads: options?.projectId === projectId ? [thread("symlink running")] : [],
+              archivedThreads: [],
+            } as never),
+        }),
+      );
+      const error = yield* assertCheckoutIdle("test", "/real/repo").pipe(
+        Effect.flip,
+        Effect.provide(symlinkLayer),
+      );
+      expect(error.detail).toContain("'symlink running'");
+    }),
   );
 });

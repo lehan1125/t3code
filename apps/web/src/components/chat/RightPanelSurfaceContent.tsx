@@ -73,6 +73,7 @@ export function RightPanelSurfaceContent(props: {
   readonly keybindings: ResolvedKeybindingsConfig;
   readonly configuredPreviewUrls: ReadonlyArray<string>;
   readonly workspaceMutationId: string | null;
+  readonly filesWorkspaceRevision?: string | null | undefined;
   /** What the diff is read under, as the Changes totals are; see `useWorkspaceRevision`. */
   readonly workspaceRevision: string | null;
   readonly getShortcutContext: () => ShortcutMatchContext;
@@ -301,7 +302,7 @@ export function RightPanelSurfaceContent(props: {
             folderTrail={surface.folderTrail}
             onPendingChange={files.onPendingChange}
             selectedFilePending={surface.kind === "file" && files.pendingSurfaceIds.has(surface.id)}
-            workspaceMutationId={props.workspaceMutationId}
+            workspaceMutationId={props.filesWorkspaceRevision ?? props.workspaceMutationId}
           />
         </Suspense>
       );

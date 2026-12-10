@@ -4,7 +4,7 @@ import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import { ProjectListEntriesError, type EnvironmentId, type ProjectEntry } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-react-native";
 
@@ -109,6 +109,7 @@ export function useFileTreeEntries(input: {
   readonly cwd: string | null;
   readonly environmentId: EnvironmentId | null;
   readonly searchQuery: string;
+  readonly checkoutRevision?: number | undefined;
 }) {
   const { cwd, environmentId } = input;
   const searching = input.searchQuery.trim().length > 0;
@@ -458,9 +459,12 @@ export function useFileTreeEntries(input: {
     refreshRoot();
     if (searching && !missingRoot) refreshSearch();
     const paths = new Set(
-      [...directories.entries.keys(), ...directories.errors.keys(), ...directories.loading].filter(
-        (path) => snapshot.reachableDirectories.has(path),
-      ),
+      [
+        ...directories.expandedPaths,
+        ...directories.entries.keys(),
+        ...directories.errors.keys(),
+        ...directories.loading,
+      ].filter((path) => snapshot.reachableDirectories.has(path)),
     );
     for (const controller of requests.pending.values()) controller.abort();
     requests.pending.clear();
@@ -505,6 +509,19 @@ export function useFileTreeEntries(input: {
       }
     });
   };
+
+  const refreshedCheckout = useRef<{ readonly target: object; readonly revision: number } | null>(
+    null,
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts directory reads from the old Git checkout and reloads the visible tree
+  useEffect(() => {
+    if (cwd === null) return;
+    const revision = input.checkoutRevision ?? 0;
+    const previous = refreshedCheckout.current;
+    refreshedCheckout.current = { target, revision };
+    if (previous === null || previous.target !== target || previous.revision === revision) return;
+    void refresh();
+  }, [input.checkoutRevision, cwd, target, refresh]);
 
   const revealSelection = (path: string | null) => {
     if (missingRoot) return;

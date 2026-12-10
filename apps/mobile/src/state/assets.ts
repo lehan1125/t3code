@@ -153,7 +153,7 @@ interface FreshAssetUrlKey {
   /** A reconnect changes the base URL, and any URL minted against the old one is unusable. */
   readonly httpBaseUrl: string | null;
   /** Bumped by Retry so a file replaced on disk is reauthorized. */
-  readonly revision: number;
+  readonly revision: number | string;
 }
 
 class AssetUrlUnavailableError extends Schema.TaggedError<AssetUrlUnavailableError>()(
@@ -206,7 +206,7 @@ const noSessionGeneration = Atom.make(0);
 export function useFreshAssetUrl(
   environmentId: EnvironmentId | null,
   resource: AssetResource | null,
-  revision: number,
+  revision: number | string,
 ): AsyncResult.AsyncResult<AuthorizedAssetUrl, Error> {
   const connection = usePreparedConnection(environmentId);
   const httpBaseUrl = connection._tag === "Some" ? connection.value.httpBaseUrl : null;

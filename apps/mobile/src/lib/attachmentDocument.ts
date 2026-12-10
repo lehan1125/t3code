@@ -34,7 +34,7 @@ interface AttachmentTextKey {
   readonly environmentId: EnvironmentId | null;
   readonly resource: AssetResource;
   readonly sizeBytes: number;
-  readonly revision: number;
+  readonly revision: number | string;
 }
 
 async function readAttachmentText(key: AttachmentTextKey, signal: AbortSignal) {
@@ -55,7 +55,13 @@ async function readAttachmentText(key: AttachmentTextKey, signal: AbortSignal) {
     signal,
     headers: {
       ...(key.sizeBytes > 0 ? { Range: `bytes=0-${FILE_TEXT_PREVIEW_MAX_BYTES}` } : {}),
-      ...(key.revision > 0 ? { "Cache-Control": "no-cache" } : {}),
+      ...((
+        typeof key.revision === "string"
+          ? key.revision !== "" && key.revision !== ":0" && key.revision !== "0:0"
+          : key.revision > 0
+      )
+        ? { "Cache-Control": "no-cache" }
+        : {}),
     },
   });
   return readFilePreviewResponse(response, signal);

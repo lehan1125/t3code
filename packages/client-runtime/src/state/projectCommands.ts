@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import { type EnvironmentRpcInput, request, requestGuarded } from "../rpc/client.ts";
 import type { EnvironmentProject } from "./models.ts";
@@ -26,7 +26,7 @@ import {
 import { createProject, deleteProject, updateProject } from "../operations/commands.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createFileMetadataAtoms } from "./fileMetadata.ts";
-import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
+import { resolveWorkspaceFilePath, workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { invalidateProjectFileContents } from "./projectFileContents.ts";
 
 export type {
@@ -82,6 +82,11 @@ export class ScratchProjectNotLoadedError extends Schema.TaggedError<ScratchProj
   }
 }
 
+export type InvalidateWorkspaceFiles = (
+  target: { readonly environmentId: EnvironmentId; readonly input: { readonly cwd: string } },
+  registry: AtomRegistry.AtomRegistry,
+) => ReturnType<ReturnType<typeof createFileMetadataAtoms>["invalidateSubtree"]>;
+
 export function createProjectEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | SecureRandom.SecureRandom | R, E>,
   options: {
@@ -97,6 +102,57 @@ export function createProjectEnvironmentAtoms<R, E>(
     ),
   );
   const fileReadTargets = new WeakMap<Atom.Atom<unknown>, OptimisticProjectFileTarget>();
+  const workspaceQueryTargets = new WeakMap<
+    Atom.Atom<unknown>,
+    { readonly environmentId: EnvironmentId; readonly cwd: string }
+  >();
+  const trackWorkspaceQuery =
+    <Input extends { readonly cwd: string }, A, E>(
+      query: (
+        target: { readonly environmentId: EnvironmentId; readonly input: Input },
+        mountScope?: string,
+      ) => Atom.Atom<AsyncResult.AsyncResult<A, E>>,
+    ) =>
+    (target: Parameters<typeof query>[0], mountScope?: string) => {
+      const atom = query(target, mountScope);
+      workspaceQueryTargets.set(atom.initialValueTarget ?? atom, {
+        environmentId: target.environmentId,
+        cwd: target.input.cwd,
+      });
+      return atom;
+    };
+  const invalidateWorkspace: InvalidateWorkspaceFiles = (
+    { environmentId, input: { cwd } },
+    registry,
+  ) =>
+    fileMetadata.invalidateSubtree(cwd).pipe(
+      Effect.andThen(
+        Effect.sync(() =>
+          Atom.batch(() => {
+            const paths = new Set([cwd]);
+            invalidateProjectFileContents({
+              registry,
+              environmentId,
+              paths,
+              targets: fileReadTargets,
+              optimisticFile: (target) => optimisticFileFamily(optimisticProjectFileKey(target)),
+            });
+            fileMetadata.refreshSubtrees(environmentId, paths, registry);
+            for (const node of registry.getNodes().values()) {
+              const target = workspaceQueryTargets.get(node.atom);
+              if (target?.environmentId !== environmentId) continue;
+              if (
+                workspaceRelativeFilePath(target.cwd, cwd) === null &&
+                workspaceRelativeFilePath(cwd, target.cwd) === null
+              )
+                continue;
+              node.setInitialValue(AsyncResult.initial(true));
+              registry.refresh(node.atom);
+            }
+          }),
+        ),
+      ),
+    );
   const readFileQuery = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:projects:read-file",
     tag: WS_METHODS.projectsReadFile,
@@ -135,6 +191,7 @@ export function createProjectEnvironmentAtoms<R, E>(
       JSON.stringify([environmentId, input.projectId]),
   };
   return {
+    invalidateWorkspace,
     fileMetadata: fileMetadata.metadata,
     fileMetadataThread: fileMetadata.retainThread,
     invalidateFileMetadata: createEnvironmentCommand(runtime, {
@@ -150,32 +207,48 @@ export function createProjectEnvironmentAtoms<R, E>(
             ),
         ),
     }),
-    searchEntries: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:projects:search-entries",
-      tag: WS_METHODS.projectsSearchEntries,
-      staleTimeMs: 15_000,
-      execute: (input) =>
-        fileMetadata.seedAfterRead(
-          request(WS_METHODS.projectsSearchEntries, input),
-          (result, isCurrent) => fileMetadata.rememberEntries(input.cwd, result.entries, isCurrent),
-        ),
-    }),
-    listEntries: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:projects:list-entries",
-      tag: WS_METHODS.projectsListEntries,
-      staleTimeMs: 30_000,
-      idleTtlMs: 5 * 60_000,
-      execute: (input) =>
-        fileMetadata.seedAfterRead(
-          request(WS_METHODS.projectsListEntries, input),
-          (result, isCurrent) => fileMetadata.rememberEntries(input.cwd, result.entries, isCurrent),
-        ),
-    }),
-    listIgnoredFiles: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:projects:list-ignored-files",
-      tag: WS_METHODS.projectsListIgnoredFiles,
-      staleTimeMs: 15_000,
-    }),
+    searchEntries: trackWorkspaceQuery(
+      createEnvironmentRpcQueryAtomFamily(runtime, {
+        label: "environment-data:projects:search-entries",
+        tag: WS_METHODS.projectsSearchEntries,
+        staleTimeMs: 15_000,
+        execute: (input) =>
+          fileMetadata.seedAfterRead(
+            request(WS_METHODS.projectsSearchEntries, input),
+            (result, isCurrent) =>
+              fileMetadata.rememberEntries(input.cwd, result.entries, isCurrent),
+          ),
+      }),
+    ),
+    listEntries: trackWorkspaceQuery(
+      createEnvironmentRpcQueryAtomFamily(runtime, {
+        label: "environment-data:projects:list-entries",
+        tag: WS_METHODS.projectsListEntries,
+        staleTimeMs: 30_000,
+        idleTtlMs: 5 * 60_000,
+        execute: (input) =>
+          fileMetadata.seedAfterRead(
+            request(WS_METHODS.projectsListEntries, input),
+            (result, isCurrent) =>
+              fileMetadata.rememberEntries(input.cwd, result.entries, isCurrent),
+          ),
+      }),
+    ),
+    listIgnoredFiles: trackWorkspaceQuery(
+      createEnvironmentRpcQueryAtomFamily(runtime, {
+        label: "environment-data:projects:list-ignored-files",
+        tag: WS_METHODS.projectsListIgnoredFiles,
+        staleTimeMs: 15_000,
+      }),
+    ),
+    searchContents: trackWorkspaceQuery(
+      createEnvironmentRpcQueryAtomFamily(runtime, {
+        label: "environment-data:projects:search-contents",
+        tag: WS_METHODS.projectsSearchContents,
+        staleTimeMs: 5_000,
+        idleTtlMs: 60_000,
+      }),
+    ),
     readFile,
     optimisticFile: (target: OptimisticProjectFileTarget) =>
       optimisticFileFamily(optimisticProjectFileKey(target)),

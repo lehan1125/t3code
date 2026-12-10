@@ -7,7 +7,7 @@ import {
   type AuthSessionState,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
-import { Atom, AsyncResult } from "effect/reactivity";
+import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
@@ -18,16 +18,22 @@ const state = vi.hoisted(() => ({
   assetQuery: vi.fn(),
   executeQuery: vi.fn(),
   preparedConnectionAtom: null as unknown,
+  registry: null as AtomRegistry.AtomRegistry | null,
 }));
 
-vi.mock("react", () => ({ useCallback: <A>(callback: A) => callback }));
+vi.mock("react", () => ({
+  useCallback: <A>(callback: A) => callback,
+  useMemo: <A>(compute: () => A) => compute(),
+}));
 vi.mock("@effect/atom-react", () => ({
   useAtomMount: () => undefined,
   useAtomSubscribe: () => undefined,
-  useAtomValue: (atom: unknown) =>
-    atom === state.assetAtom
-      ? AsyncResult.success({ relativeUrl: "/api/assets/image.png", expiresAt: 1 })
-      : AsyncResult.initial(false),
+  useAtomValue: (atom: Atom.Atom<unknown>) =>
+    state.registry !== null
+      ? state.registry.get(atom)
+      : atom === state.assetAtom
+        ? AsyncResult.success({ relativeUrl: "/api/assets/image.png", expiresAt: 1 })
+        : AsyncResult.initial(false),
 }));
 vi.mock("./session", () => ({
   environmentSession: {
@@ -65,6 +71,7 @@ vi.mock("gt-react-native", async (importOriginal) => {
 });
 
 import { refreshAssetUrl, useRefreshAssetUrl, useAssetUrlState } from "./assets";
+import { useWorkspaceFileAssetUrlState } from "../features/files/workspaceFileAssetUrl";
 
 const environmentId = EnvironmentId.make("asset-environment");
 const threadId = ThreadId.make("asset-thread");
@@ -106,6 +113,46 @@ it("hides host assets with a denied grant while preserving attachments", () => {
     expiresAt: 1,
     url: "https://host.test/api/assets/image.png",
   });
+});
+
+it("re-mints a workspace preview URL when the checkout changes at the same path", () => {
+  const registry = AtomRegistry.make();
+  state.registry = registry;
+  state.session = { authenticated: true, scopes: [AuthFilesystemReadScope] };
+  const minted = (nonce: string) =>
+    AsyncResult.success({ relativeUrl: `/api/assets/image.png?token=${nonce}`, expiresAt: 1 });
+  const answer = Atom.make(minted("first")).pipe(Atom.keepAlive);
+  const reauthorize = vi.fn();
+  state.assetQuery.mockReturnValue(Atom.readable((get) => get(answer), reauthorize));
+  const readPreview = (revision: string) =>
+    useWorkspaceFileAssetUrlState({
+      cwd: "/repo",
+      environmentId,
+      relativePath: "image.png",
+      threadId,
+      revision,
+    });
+
+  try {
+    expect(readPreview("10:0")).toMatchObject({
+      _tag: "Success",
+      url: "https://host.test/api/assets/image.png?token=first",
+    });
+    reauthorize.mockClear();
+    readPreview("10:0");
+    expect(reauthorize).not.toHaveBeenCalled();
+
+    readPreview("11:0");
+    expect(reauthorize).toHaveBeenCalledTimes(1);
+    registry.set(answer, minted("second"));
+    expect(readPreview("11:0")).toMatchObject({
+      _tag: "Success",
+      url: "https://host.test/api/assets/image.png?token=second",
+    });
+  } finally {
+    state.registry = null;
+    registry.dispose();
+  }
 });
 
 it("lets the server authorize an explicit refresh before the client grant loads", async () => {

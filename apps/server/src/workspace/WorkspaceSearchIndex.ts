@@ -35,6 +35,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
+import { findGitCheckout, gitCheckoutFingerprint } from "../vcs/checkoutState.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 
@@ -136,20 +137,34 @@ export class WorkspaceSearchIndexDestroyFailed extends Schema.TaggedError<Worksp
 export class WorkspaceSearchIndex extends Context.Service<
   WorkspaceSearchIndex,
   {
-    readonly list: () => Effect.Effect<ProjectListEntriesResult, WorkspaceSearchIndexSearchFailed>;
+    readonly list: () => Effect.Effect<
+      ProjectListEntriesResult,
+      | WorkspaceSearchIndexSearchFailed
+      | WorkspaceSearchIndexRefreshFailed
+      | WorkspaceSearchIndexScanTimedOut
+    >;
     readonly search: (
       query: string,
       limit: number,
       kind?: ProjectEntryKind,
       imageOnly?: boolean,
-    ) => Effect.Effect<ProjectSearchEntriesResult, WorkspaceSearchIndexSearchFailed>;
+    ) => Effect.Effect<
+      ProjectSearchEntriesResult,
+      | WorkspaceSearchIndexSearchFailed
+      | WorkspaceSearchIndexRefreshFailed
+      | WorkspaceSearchIndexScanTimedOut
+    >;
     readonly searchContents: (
       input: Omit<ProjectSearchContentsInput, "cwd">,
     ) => Effect.Effect<
       ProjectSearchContentsResult,
-      WorkspaceSearchIndexScanTimedOut | WorkspaceSearchIndexSearchFailed
+      | WorkspaceSearchIndexScanTimedOut
+      | WorkspaceSearchIndexSearchFailed
+      | WorkspaceSearchIndexRefreshFailed
     >;
-    readonly refresh: () => Effect.Effect<void, WorkspaceSearchIndexRefreshFailed>;
+    readonly refresh: (
+      checkoutOnly?: boolean,
+    ) => Effect.Effect<void, WorkspaceSearchIndexRefreshFailed | WorkspaceSearchIndexScanTimedOut>;
   }
 >()("t3/workspace/WorkspaceSearchIndex") {}
 
@@ -527,6 +542,7 @@ const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths"
   vcsProcess: VcsProcess.VcsProcess["Service"],
   cwd: string,
   hostIsWindows: boolean,
+  gitCheckout: boolean,
 ) {
   const result = yield* vcsProcess
     .run({
@@ -547,8 +563,28 @@ const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths"
       timeoutMs: 10_000,
       maxOutputBytes: 16 * 1024 * 1024,
     })
-    .pipe(Effect.orElseSucceed(() => undefined));
-  if (!result || result.exitCode !== 0 || result.stdoutTruncated) return [];
+    .pipe(
+      Effect.mapError(
+        (cause) =>
+          new WorkspaceSearchIndexRefreshFailed({
+            cwd,
+            reason: "Could not read Git ignored paths.",
+            cause,
+          }),
+      ),
+      Effect.catch((error) => (gitCheckout ? Effect.fail(error) : Effect.undefined)),
+    );
+  if (!result) return [];
+  if (result.exitCode !== 0 || result.stdoutTruncated) {
+    if (!gitCheckout) return [];
+    return yield* new WorkspaceSearchIndexRefreshFailed({
+      cwd,
+      reason: result.stdoutTruncated
+        ? "Git ignored paths output was truncated."
+        : "git ls-files failed.",
+      cause: result.stderr,
+    });
+  }
   // Folders keep their trailing `/`.
   return result.stdout
     .split("\0")
@@ -634,6 +670,29 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  let checkout: Awaited<ReturnType<typeof findGitCheckout>> = null;
+  const fingerprint = Effect.tryPromise({
+    try: async () => {
+      const previous = checkout;
+      if (previous !== null) {
+        const stamp = await gitCheckoutFingerprint(previous.gitDir);
+        if (stamp !== null) return stamp;
+      }
+      checkout = await findGitCheckout(cwd);
+      return checkout === null ? null : gitCheckoutFingerprint(checkout.gitDir);
+    },
+    catch: (cause) =>
+      new WorkspaceSearchIndexRefreshFailed({
+        cwd,
+        reason: "Could not read Git checkout state.",
+        cause,
+      }),
+  });
+  let checkoutStamp = yield* fingerprint.pipe(
+    Effect.mapError(
+      (cause) => new WorkspaceSearchIndexCreateFailed({ cwd, reason: cause.reason, cause }),
+    ),
+  );
   const finder = yield* Effect.acquireRelease(createFinder(cwd, variant), (finder) =>
     Effect.try({
       try: () => finder.destroy(),
@@ -677,10 +736,12 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   };
 
   // Like ripgrep and fff, a `.ignore` that re-includes a path overrules Git's ignore rules for it.
-  const loadIgnoredPaths = Effect.fn("WorkspaceSearchIndex.loadIgnoredPaths")(function* () {
+  const loadIgnoredPaths = Effect.fn("WorkspaceSearchIndex.loadIgnoredPaths")(function* (
+    gitCheckout: boolean,
+  ) {
     const decide = makeIgnoreFileDecider();
     const ignored = new Set<string>();
-    for (const entry of yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows)) {
+    for (const entry of yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows, gitCheckout)) {
       const relativePath = trimDirectorySeparator(entry);
       if ((yield* decide(relativePath, entry.endsWith("/"))) !== "included") {
         ignored.add(relativePath);
@@ -688,7 +749,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
     return ignored;
   });
-  let ignoredPaths = yield* loadIgnoredPaths();
+  let ignoredPaths = yield* loadIgnoredPaths(checkoutStamp !== null).pipe(
+    Effect.mapError(
+      (cause) => new WorkspaceSearchIndexCreateFailed({ cwd, reason: cause.reason, cause }),
+    ),
+  );
   if (variant === "paths") {
     yield* waitForIndexReady(
       cwd,
@@ -1184,10 +1249,17 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
   });
 
-  const refresh: WorkspaceSearchIndex["Service"]["refresh"] = Effect.fn(
-    "WorkspaceSearchIndex.refresh",
-  )(function* () {
-    // scanFiles waits on fff's picker lock, which its watcher can hold for seconds.
+  const waitForRefreshScan = waitForIndexReady(
+    cwd,
+    finder,
+    ({ reason, cause }) => new WorkspaceSearchIndexRefreshFailed({ cwd, reason, cause }),
+  );
+  const rescan = Effect.fn("WorkspaceSearchIndex.rescan")(function* (input: {
+    readonly checkoutChanged: boolean;
+    readonly gitCheckout: boolean;
+  }) {
+    // fff can coalesce a scan request into a scan already in progress.
+    if (input.checkoutChanged) yield* waitForRefreshScan;
     const result = yield* Effect.tryPromise({
       try: () => finder.scanFilesAsync(),
       catch: (cause) =>
@@ -1198,29 +1270,83 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         }),
     });
     if (!result.ok) {
-      return yield* new WorkspaceSearchIndexRefreshFailed({
-        cwd,
-        reason: result.error,
-      });
+      return yield* new WorkspaceSearchIndexRefreshFailed({ cwd, reason: result.error });
     }
-    // A rescan that outlasts the wait keeps running, and the finder answers
-    // from its previous index until it finishes, so the index stays usable.
-    yield* waitForIndexReady(
-      cwd,
-      finder,
-      ({ reason, cause }) =>
-        new WorkspaceSearchIndexRefreshFailed({
-          cwd,
-          reason,
-          cause,
-        }),
-    ).pipe(Effect.catchTags({ WorkspaceSearchIndexScanTimedOut: () => Effect.void }));
-    ignoredPaths = yield* loadIgnoredPaths();
+    if (input.checkoutChanged) {
+      yield* waitForRefreshScan;
+      ignoredPaths = yield* loadIgnoredPaths(input.gitCheckout);
+      if (pendingSymlinkScan !== undefined) yield* Deferred.await(pendingSymlinkScan);
+      lastSymlinkScan = undefined;
+    } else {
+      // A non-checkout rescan that outlasts the wait keeps running, and the finder answers
+      // from its previous index until it finishes, so the index stays usable.
+      yield* waitForRefreshScan.pipe(
+        Effect.catchTags({ WorkspaceSearchIndexScanTimedOut: () => Effect.void }),
+      );
+      ignoredPaths = yield* loadIgnoredPaths(input.gitCheckout);
+    }
     invalidateSymlinkScan();
+  });
+
+  type RefreshError = WorkspaceSearchIndexRefreshFailed | WorkspaceSearchIndexScanTimedOut;
+  let pendingRefresh: Deferred.Deferred<void, RefreshError> | undefined;
+  const awaitRefresh = (pending: Deferred.Deferred<void, RefreshError>) =>
+    Deferred.await(pending).pipe(
+      Effect.timeoutOrElse({
+        duration: WORKSPACE_INDEX_SCAN_TIMEOUT,
+        orElse: () =>
+          Effect.fail(
+            new WorkspaceSearchIndexScanTimedOut({
+              cwd,
+              timeout: WORKSPACE_INDEX_SCAN_TIMEOUT,
+            }),
+          ),
+      }),
+    );
+  const refresh: WorkspaceSearchIndex["Service"]["refresh"] = Effect.fn(
+    "WorkspaceSearchIndex.refresh",
+  )(function* (checkoutOnly = false) {
+    let force = !checkoutOnly;
+    while (true) {
+      const stamp = yield* fingerprint;
+      const refreshed = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          if (pendingRefresh !== undefined) {
+            yield* restore(awaitRefresh(pendingRefresh));
+            return true;
+          }
+          if (!force && stamp === checkoutStamp) return false;
+          const done = Deferred.makeUnsafe<void, RefreshError>();
+          pendingRefresh = done;
+          yield* rescan({
+            checkoutChanged: stamp !== checkoutStamp,
+            gitCheckout: stamp !== null,
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                checkoutStamp = stamp;
+              }),
+            ),
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                pendingRefresh = undefined;
+              }).pipe(Effect.andThen(Deferred.done(done, exit))),
+            ),
+            Effect.interruptible,
+            Effect.forkIn(indexScope),
+          );
+          yield* restore(awaitRefresh(done));
+          return true;
+        }),
+      );
+      if (!refreshed) return;
+      force = false;
+    }
   });
 
   const list: WorkspaceSearchIndex["Service"]["list"] = Effect.fn("WorkspaceSearchIndex.list")(
     function* () {
+      yield* refresh(true);
       const incompleteBeforeQuery = yield* hasIncompleteInitialScan();
       const result = yield* searchVisible(
         "",
@@ -1321,6 +1447,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     // fff parses any word containing "[" or "{" as a glob and has no escape for them; fuzzy
     // matching is subsequence-based, so dropping them still matches "[id]" and "a{b}" paths.
     // "{" is dropped only when the query finds nothing as a glob, so "*.{ts,tsx}" keeps working.
+    yield* refresh(true);
     const query = rawQuery.replaceAll("[", "");
     const incompleteBeforeQuery = yield* hasIncompleteInitialScan();
     let mapped = yield* searchNames(query, limit, kind, imageOnly);
@@ -1333,6 +1460,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const searchContents: WorkspaceSearchIndex["Service"]["searchContents"] = Effect.fn(
     "WorkspaceSearchIndex.searchContents",
   )(function* (input) {
+    yield* refresh(true);
     if (!(yield* isContentIndexReady())) {
       const gitResult = yield* searchContentsWithGit(input);
       if (Option.isSome(gitResult)) return gitResult.value;
@@ -1418,13 +1546,13 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   return WorkspaceSearchIndex.of({ list, refresh, search, searchContents });
 });
 
-export const WORKSPACE_SEARCH_INDEX_VARIANTS = ["paths", "content"] as const;
+const WORKSPACE_SEARCH_INDEX_VARIANTS = ["paths", "content"] as const;
 export type WorkspaceSearchIndexVariant = (typeof WORKSPACE_SEARCH_INDEX_VARIANTS)[number];
 
 export const workspaceSearchIndexKey = (cwd: string, variant: WorkspaceSearchIndexVariant) =>
   `${variant}\n${cwd}`;
 
-function parseWorkspaceSearchIndexKey(key: string): {
+export function parseWorkspaceSearchIndexKey(key: string): {
   readonly cwd: string;
   readonly variant: WorkspaceSearchIndexVariant;
 } {

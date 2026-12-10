@@ -655,6 +655,7 @@ export function makeClaudeDescendantPoll(
 export const ClaudeProviderCapabilitiesV2 = {
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
+    supportsResumeAcrossWorkspaceChange: false,
     supportsModelSwitchInSession: true,
     supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: false,

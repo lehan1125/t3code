@@ -1,3 +1,4 @@
+import { useCheckoutRevision } from "../../state/vcs";
 import { formatFilePathForClipboard } from "@t3tools/client-runtime/media-actions";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
@@ -515,6 +516,10 @@ export function ThreadFilesTreeScreen(props: ThreadFilesRouteScreenProps) {
     environmentId,
     cwd: canReadFiles && !hasFileInspector ? cwd : null,
     searchQuery,
+    checkoutRevision: useCheckoutRevision(
+      environmentId,
+      canReadFiles && !hasFileInspector ? cwd : null,
+    ),
   });
   const handleReturnToThread = () => {
     if (navigation.canGoBack()) {
@@ -673,6 +678,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     messages,
   );
   const { canReadFiles } = fileAccess;
+  const checkoutRevision = useCheckoutRevision(environmentId, canReadFiles ? cwd : null);
   const targetPath =
     cwd !== null && relativePath !== null ? resolveWorkspaceFilePath(cwd, relativePath) : null;
   const metadata = useEnvironmentQuery(
@@ -687,6 +693,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     environmentId,
     cwd: canReadFiles ? directoryPath : null,
     searchQuery,
+    checkoutRevision,
   });
   const [modeOverride, setModeOverride] = useState<{
     readonly path: string;
@@ -694,8 +701,12 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   } | null>(null);
   const [textSelectionPath, setTextSelectionPath] = useState<string | null>(null);
   const [previewRevision, setPreviewRevision] = useState(0);
-  const previewKey = JSON.stringify([environmentId, cwd, relativePath, previewRevision]);
-  const [fullScreenPreview, setFullScreenPreview] = useState<FilePreviewSource | null>(null);
+  const assetRevision =
+    checkoutRevision === 0 && previewRevision === 0
+      ? null
+      : `${checkoutRevision}:${previewRevision}`;
+  const previewKey = JSON.stringify([environmentId, cwd, relativePath, assetRevision]);
+  const [fullScreenPreviewPath, setFullScreenPreviewPath] = useState<string | null>(null);
   const isVideoFile = relativePath !== null && isVideoPreviewFile(relativePath);
   const isAudioFile = relativePath !== null && !isVideoFile && isAudioPreviewFile(relativePath);
   const isBrowserFile =
@@ -724,6 +735,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     metadataKind: metadata.data?.kind,
     activeMode: resolvedActiveMode,
   });
+  // The checkout subscription invalidates file metadata and contents together.
   const fileQuery = useEnvironmentQuery(
     canReadFiles &&
       environmentId !== null &&
@@ -738,6 +750,10 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   );
   const fileData = fileQuery.data as ProjectReadFileResult | null;
   const [fileRefreshCount, setFileRefreshCount] = useState(0);
+  const downloadRevision: number | string =
+    checkoutRevision === 0 && fileRefreshCount === 0
+      ? 0
+      : `${checkoutRevision}:${fileRefreshCount}`;
   const fullText = useFullFileText({
     environmentId,
     threadId,
@@ -745,7 +761,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
       fileData?.truncated === true && fileData.byteLength <= MOBILE_FULL_FILE_MAX_BYTES
         ? targetPath
         : null,
-    revision: `${fileData?.byteLength ?? 0}:${fileRefreshCount}`,
+    revision: `${fileData?.byteLength ?? 0}:${downloadRevision}`,
   });
   const assetPreviewPath =
     !metadataPending &&
@@ -759,6 +775,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     relativePath: assetPreviewPath,
     threadId,
     draftCwd: threadId === null ? cwd : null,
+    revision: assetRevision,
   });
   const assetPreviewUri = assetPreview._tag === "Success" ? assetPreview.url : null;
   // The server reads only UTF-8. Like web, a file it rejects is decoded from its downloaded bytes,
@@ -774,7 +791,11 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
       ? null
       : { _tag: "draft-workspace-file", cwd, path: relativePath, disposition: "attachment" };
   }, [needsDecodedText, targetPath, relativePath, threadId, cwd]);
-  const decodedTextUrlResult = useFreshAssetUrl(environmentId, decodedTextResource, 0);
+  const decodedTextUrlResult = useFreshAssetUrl(
+    environmentId,
+    decodedTextResource,
+    downloadRevision,
+  );
   const decodedTextUrl =
     AsyncResult.isSuccess(decodedTextUrlResult) && !decodedTextUrlResult.waiting
       ? decodedTextUrlResult.value
@@ -787,7 +808,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
           environmentId,
           resource: decodedTextResource,
           sizeBytes: metadata.data?.byteLength ?? 0,
-          revision: fileRefreshCount,
+          revision: downloadRevision,
         })
       : noAttachmentText,
   );
@@ -835,9 +856,9 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
         }
       : null;
   const previewUri =
-    assetPreviewUri === null || previewRevision === 0
+    assetPreviewUri === null || assetRevision === null
       ? assetPreviewUri
-      : `${assetPreviewUri}${assetPreviewUri.includes("?") ? "&" : "?"}revision=${previewRevision}`;
+      : `${assetPreviewUri}${assetPreviewUri.includes("?") ? "&" : "?"}revision=${encodeURIComponent(assetRevision)}`;
   // Remounting the preview after a re-mint is what makes a failed asset URL retryable.
   const handleRetryPreview = () => {
     void assetPreview.refresh().finally(() => setPreviewRevision((current) => current + 1));
@@ -990,22 +1011,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
             title: gt("Open PDF"),
             icon: "arrow.up.left.and.arrow.down.right",
             inline: false,
-            onPress: () =>
-              setFullScreenPreview({
-                kind: "pdf",
-                uri: previewUri,
-                name: basename(relativePath),
-                ...(environmentId !== null && assetPreview.resource !== null
-                  ? {
-                      actionsSource: {
-                        name: basename(relativePath),
-                        mimeType: "application/pdf",
-                        environmentId,
-                        resource: assetPreview.resource,
-                      },
-                    }
-                  : {}),
-              }),
+            onPress: () => setFullScreenPreviewPath(relativePath),
           } as const)
         : null,
       isBrowserFile && typeof assetPreviewUri === "string"
@@ -1129,6 +1135,25 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
 
   const headerSubtitle = fileHeaderSubtitle(projectName, relativePath);
 
+  const fullScreenPreview: FilePreviewSource | null =
+    fullScreenPreviewPath !== null && fullScreenPreviewPath === relativePath && previewUri !== null
+      ? {
+          kind: "pdf",
+          uri: previewUri,
+          name: basename(relativePath),
+          ...(environmentId !== null && assetPreview.resource !== null
+            ? {
+                actionsSource: {
+                  name: basename(relativePath),
+                  mimeType: "application/pdf",
+                  environmentId,
+                  resource: assetPreview.resource,
+                },
+              }
+            : {}),
+        }
+      : null;
+
   return withInspector(
     <View className="flex-1 bg-sheet">
       <FileHeader
@@ -1167,7 +1192,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
       </ScreenContent>
       <FilePreviewModal
         source={fullScreenPreview}
-        onRequestClose={() => setFullScreenPreview(null)}
+        onRequestClose={() => setFullScreenPreviewPath(null)}
       />
     </View>,
   );

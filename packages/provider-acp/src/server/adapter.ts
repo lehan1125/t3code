@@ -944,6 +944,7 @@ export interface AcpAdapterV2Options {
 export const AcpProviderCapabilitiesV2 = {
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
+    supportsResumeAcrossWorkspaceChange: false,
     supportsModelSwitchInSession: false,
     supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: false,

@@ -305,6 +305,21 @@ describe("resolveBranchSelectionTarget", () => {
     }
   });
 
+  it("moves back to the project root when the default ref has no assigned worktree", () => {
+    expect(
+      resolveBranchSelectionTarget({
+        activeProjectCwd: "/repo",
+        activeWorktreePath: "/worktrees/current",
+        refName: { isDefault: true, worktreePath: null },
+      }),
+    ).toEqual({
+      checkoutCwd: "/repo",
+      nextWorktreePath: null,
+      reuseExistingWorktree: false,
+      staysInActiveCheckout: false,
+    });
+  });
+
   it("keeps checkout in the current worktree for non-default refs", () => {
     expect(
       resolveBranchSelectionTarget({

@@ -342,3 +342,29 @@ it.effect(
       ),
     ),
 );
+
+it.effect("uses the live adapter capability for a workspace move with a legacy session", () =>
+  Effect.gen(function* () {
+    const service = yield* ProviderSwitch.ProviderSwitchServiceV2;
+    const thread = projection();
+    const { supportsResumeAcrossWorkspaceChange: _legacy, ...sessions } =
+      capabilitiesWithoutModelSwitch.sessions;
+    const result = yield* service.plan({
+      projection: {
+        ...thread,
+        providerSessions: thread.providerSessions.map((session) => ({
+          ...session,
+          capabilities: { ...session.capabilities, sessions },
+        })),
+      },
+      targetModelSelection: thread.thread.modelSelection,
+      workspace: { current: "/repo", target: "/worktree" },
+    });
+    assert.equal(result.instanceChanged, false);
+    assert.equal(result.transition.type, "restart_and_resume");
+  }).pipe(
+    Effect.provide(
+      layerTest({ [currentInstanceId]: { continuationKey: "codex:account:primary" } }),
+    ),
+  ),
+);

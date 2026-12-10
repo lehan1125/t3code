@@ -68,6 +68,8 @@ const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
   sessions: {
     ...AcpProviderCapabilitiesV2.sessions,
+    // session/load keeps the workspace saved in the native conversation.
+    supportsResumeAcrossWorkspaceChange: false,
     supportsModelSwitchInSession: true,
     supportsRuntimeModeSwitchInSession: true,
   },

@@ -12,6 +12,7 @@ const base = {
   runtimeMode: "full-access" as const,
   interactionMode: "default" as const,
   workspace: "/repo",
+  supportsResumeAcrossWorkspaceChange: false,
 };
 
 it("reuses compatible sessions and treats interaction mode as turn-scoped", () => {
@@ -57,7 +58,12 @@ it("restarts compatible instances for workspace or runtime changes", () => {
   assert.deepEqual(
     decideProviderSessionTransition({
       current: base,
-      target: { ...base, workspace: "/other", available: true },
+      target: {
+        ...base,
+        workspace: "/other",
+        available: true,
+        supportsResumeAcrossWorkspaceChange: true,
+      },
     }),
     { type: "restart_and_resume" },
   );
@@ -69,6 +75,7 @@ it("preserves handoff and missing-classification outcomes across workspace chang
     modelSelection: { ...base.modelSelection, model: "gpt-5.2-codex" },
     workspace: "/other",
     available: true,
+    supportsResumeAcrossWorkspaceChange: true,
   };
   assert.deepEqual(
     decideProviderSessionTransition({
@@ -101,3 +108,23 @@ it("uses portable handoff for incompatible continuation identities", () => {
     { type: "create_with_handoff" },
   );
 });
+
+it.each([false, undefined])(
+  "hands off when workspace resume is unsupported (%s)",
+  (supportsResume) => {
+    assert.deepEqual(
+      decideProviderSessionTransition({
+        current: base,
+        target: {
+          ...base,
+          workspace: "/other",
+          available: true,
+          ...(supportsResume === undefined
+            ? {}
+            : { supportsResumeAcrossWorkspaceChange: supportsResume }),
+        },
+      }),
+      { type: "create_with_handoff" },
+    );
+  },
+);

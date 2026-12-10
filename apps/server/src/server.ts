@@ -514,6 +514,8 @@ const layerReview = ReviewService.layer.pipe(
   Layer.provideMerge(layerVcsDriverRegistry),
 );
 
+const layerWorkspaceEntries = WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer));
+
 const layerVcs = Layer.empty.pipe(
   Layer.provideMerge(VcsProjectConfig.layer),
   Layer.provideMerge(layerVcsDriverRegistry),
@@ -527,13 +529,16 @@ const layerVcs = Layer.empty.pipe(
   Layer.provideMerge(layerProjectCloneTracker),
   Layer.provideMerge(
     VcsStatusBroadcaster.layer.pipe(
-      Layer.provide(layerGitWorkflow),
+      Layer.provide(layerWorkspaceEntries),
       // The orchestration runtime also consumes the broadcaster (run
       // finalization), so the policy cannot read the store from the runtime's
       // output.
       Layer.provide(
-        VcsStatusBroadcaster.layerAutoPullPolicy.pipe(Layer.provide(ProjectStore.layer)),
+        VcsStatusBroadcaster.layerAutoPullPolicy.pipe(
+          Layer.provide(Layer.merge(ProjectStore.layer, ProjectionStoreV2.layer)),
+        ),
       ),
+      Layer.provide(layerGitWorkflow),
     ),
   ),
 );
@@ -564,8 +569,6 @@ const layerDevice = DeviceService.layer.pipe(
   Layer.provide(ProcessRunner.layer),
   Layer.provide(NetService.layer),
 );
-
-const layerWorkspaceEntries = WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer));
 
 const layerWorkspaceFileSystem = WorkspaceFileSystem.layer.pipe(
   Layer.provide(WorkspacePaths.layer),

@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { chatGitStatusAtom } from "./vcs";
 
 vi.mock("../connection/runtime", () => ({ connectionAtomRuntime: {} }));
+vi.mock("./projects", () => ({ projectEnvironment: { invalidateWorkspace: () => {} } }));
 vi.mock("@t3tools/client-runtime/state/vcs", () => ({
   createVcsActionManager: () => ({}),
   createVcsEnvironmentAtoms: () => ({}),
@@ -65,4 +66,25 @@ describe("chatGitStatusAtom", () => {
     expect(notified).toHaveLength(3);
     unsubscribe();
   });
+});
+
+it("notifies file consumers of a checkout revision on the same ref", () => {
+  const registry = AtomRegistry.make();
+  try {
+    const source = Atom.make<AsyncResult.AsyncResult<VcsStatusResult, never>>(
+      status({ checkoutRevision: 1 }),
+    );
+    const selected = chatGitStatusAtom(source as never);
+    const observed: Array<number | undefined> = [];
+    const unsubscribe = registry.subscribe(selected, (value) =>
+      observed.push(value?.checkoutRevision),
+    );
+    registry.get(selected);
+    observed.length = 0;
+    registry.set(source, status({ checkoutRevision: 2 }));
+    expect(observed).toEqual([2]);
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
 });

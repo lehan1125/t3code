@@ -397,16 +397,22 @@ export function applyOrchestrationV2ProjectionEvent(
           (session) => session.id !== event.payload.providerSessionId,
         ),
       };
-    case "provider-thread.updated":
+    case "provider-thread.updated": {
+      const previous = base.providerThreads.find((thread) => thread.id === event.payload.id);
+      const nextPayload =
+        event.payload.workspaceCwd === undefined && previous?.workspaceCwd !== undefined
+          ? { ...event.payload, workspaceCwd: previous.workspaceCwd }
+          : event.payload;
       return {
         ...base,
         thread:
-          event.payload.appThreadId === base.thread.id &&
-          !isQueuedProviderThreadPlaceholder(event.payload)
-            ? { ...base.thread, activeProviderThreadId: event.payload.id }
+          nextPayload.appThreadId === base.thread.id &&
+          !isQueuedProviderThreadPlaceholder(nextPayload)
+            ? { ...base.thread, activeProviderThreadId: nextPayload.id }
             : base.thread,
-        providerThreads: upsertEntity(base.providerThreads, event.payload),
+        providerThreads: upsertEntity(base.providerThreads, nextPayload),
       };
+    }
     case "provider-turn.updated":
       return {
         ...base,

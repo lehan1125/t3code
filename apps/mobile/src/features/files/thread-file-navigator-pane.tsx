@@ -1,3 +1,4 @@
+import { useCheckoutRevision } from "../../state/vcs";
 import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
 import { environmentSession } from "../../state/session";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -47,6 +48,7 @@ export function ThreadFileNavigatorPane(props: {
     environmentId: props.environmentId,
     cwd: canReadFiles ? props.cwd : null,
     searchQuery,
+    checkoutRevision: useCheckoutRevision(props.environmentId, canReadFiles ? props.cwd : null),
   });
   const handlePreviewFile = (relativePath: string) => {
     preloadWorkspaceFileContents({

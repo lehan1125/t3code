@@ -496,6 +496,9 @@ describe("cached VCS refs", () => {
             Effect.as({}),
           ),
         [WS_METHODS.vcsSwitchRef]: () => Effect.succeed({ refName: "feature" }),
+        [WS_METHODS.vcsCreateRef]: () => Effect.succeed({ refName: "feature" }),
+        [WS_METHODS.vcsPull]: () =>
+          Effect.succeed({ status: "pulled", refName: "feature", upstreamRef: "origin/feature" }),
       } as unknown as WsRpcProtocolClient;
       const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
         target: TARGET,
@@ -521,7 +524,12 @@ describe("cached VCS refs", () => {
           Layer.succeed(Persistence.EnvironmentCacheStore, cacheWithRefs(Option.none())),
         ),
       );
-      const atoms = createVcsEnvironmentAtoms(runtime);
+      const invalidated: string[] = [];
+      const atoms = createVcsEnvironmentAtoms(runtime, ({ input }) =>
+        Effect.sync(() => {
+          invalidated.push(input.cwd);
+        }),
+      );
       const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
         Effect.sync(() => registry.dispose()),
       );
@@ -540,9 +548,91 @@ describe("cached VCS refs", () => {
       );
 
       expect(Exit.isSuccess(checkout)).toBe(true);
+      expect(invalidated).toEqual(["/repo"]);
       yield* Deferred.succeed(releaseRefresh, undefined);
       expect(Exit.isSuccess(yield* Fiber.join(refresh))).toBe(true);
+      yield* atoms.createRef.run(registry, {
+        ...target,
+        input: { cwd: "/repo", refName: "without-switch" },
+      });
+      expect(invalidated).toEqual(["/repo"]);
+      yield* atoms.createRef.run(registry, {
+        ...target,
+        input: { cwd: "/repo", refName: "with-switch", switchRef: true },
+      });
+      yield* atoms.pull.run(registry, target);
+      expect(invalidated).toEqual(["/repo", "/repo", "/repo"]);
     }),
+  );
+
+  it.effect(
+    "records the initial checkoutRevision as baseline without invalidating and bumps generation on changes",
+    () =>
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<unknown>();
+        const client = {
+          [WS_METHODS.subscribeVcsStatus]: () => Stream.fromQueue(events),
+        } as unknown as WsRpcProtocolClient;
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(CONNECTED_CONNECTION_STATE),
+          session: yield* SubscriptionRef.make(Option.some(session(client))),
+          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const registryService = EnvironmentRegistry.EnvironmentRegistry.of({
+          followStream: (_environmentId, stream) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        } as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const runtime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registryService),
+            Layer.succeed(Persistence.EnvironmentCacheStore, cacheWithRefs(Option.none())),
+          ),
+        );
+        const invalidated: string[] = [];
+        const atoms = createVcsEnvironmentAtoms(runtime, ({ input }) =>
+          Effect.sync(() => {
+            invalidated.push(input.cwd);
+          }),
+        );
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+          Effect.sync(() => reg.dispose()),
+        );
+        const statusAtom = atoms.status({
+          environmentId: TARGET.environmentId,
+          input: { cwd: "/repo" },
+        });
+        const generationAtom = atoms.checkoutGeneration({
+          environmentId: TARGET.environmentId,
+          cwd: "/repo",
+        });
+        const pull = yield* Stream.toPull(AtomRegistry.toStreamResult(registry, statusAtom));
+
+        const initialLocal = {
+          isRepo: true,
+          hasPrimaryRemote: true,
+          isDefaultRef: true,
+          refName: "main",
+          hasWorkingTreeChanges: false,
+          workingTree: { files: [], insertions: 0, deletions: 0 },
+          checkoutRevision: 1,
+        };
+        yield* Queue.offer(events, { _tag: "snapshot", local: initialLocal, remote: null });
+        expect((yield* pull).map((value) => value.checkoutRevision)).toEqual([1]);
+        expect(invalidated).toEqual([]);
+        expect(registry.get(generationAtom)).toBe(0);
+
+        yield* Queue.offer(events, {
+          _tag: "localUpdated",
+          local: { ...initialLocal, checkoutRevision: 2 },
+        });
+        expect((yield* pull).map((value) => value.checkoutRevision)).toEqual([2]);
+        expect(invalidated).toEqual(["/repo"]);
+        expect(registry.get(generationAtom)).toBe(1);
+      }),
   );
 
   it.effect("suppresses persisted snapshots after an environment-wide clear fails", () =>

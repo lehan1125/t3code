@@ -302,6 +302,39 @@ function setup(withBrowser = false) {
 }
 
 describe("file tree workspace state", () => {
+  it("reloads the root and visible directories on checkout revision changes", async () => {
+    using screen = setup();
+    screen.render();
+    screen.updateView(["src"], "src/first.ts");
+    screen.load();
+    await screen.succeed(0, [{ kind: "file", path: "src/first.ts" }]);
+    screen.render({ checkoutRevision: 2 });
+    const directoryRequest = screen.requests.findLast(
+      ({ query }) => query.input.directoryPath === "src",
+    );
+    const rootRequest = screen.requests.findLast(({ query }) => query.input.directoryPath === "");
+    expect(directoryRequest).toBeDefined();
+    expect(rootRequest).toBeDefined();
+    await screen.succeed(screen.requests.indexOf(rootRequest!), rootEntries);
+    await screen.succeed(screen.requests.indexOf(directoryRequest!), [
+      { kind: "file", path: "src/second.ts" },
+    ]);
+    const entries = screen.current.entries.map(({ path }) => path);
+    expect(entries).toContain("src/second.ts");
+    expect(entries).not.toContain("src/first.ts");
+    const requestCount = screen.requests.length;
+    screen.render({ checkoutRevision: 2 });
+    expect(screen.requests).toHaveLength(requestCount);
+  });
+
+  it("does not trigger an extra refresh on initial mount when checkoutRevision is already populated", () => {
+    using screen = setup();
+    screen.render({ checkoutRevision: 1 });
+    expect(screen.requests).toHaveLength(0);
+    screen.render({ checkoutRevision: 2 });
+    expect(screen.requests).toHaveLength(1);
+  });
+
   it("retries failed folders once on reconnect", async () => {
     using screen = setup();
     screen.render();

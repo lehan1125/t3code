@@ -27,6 +27,7 @@ export interface ProviderSessionTransitionState {
 
 export interface ProviderSessionTransitionTarget extends ProviderSessionTransitionState {
   readonly available: boolean;
+  readonly supportsResumeAcrossWorkspaceChange: boolean;
 }
 
 export function decideProviderSessionTransition(input: {
@@ -53,6 +54,9 @@ export function decideProviderSessionTransition(input: {
   const instanceChanged = current.modelSelection.instanceId !== target.modelSelection.instanceId;
   const runtimeChanged = current.runtimeMode !== target.runtimeMode;
   const workspaceChanged = current.workspace !== target.workspace;
+  if (workspaceChanged && !target.supportsResumeAcrossWorkspaceChange) {
+    return { type: "create_with_handoff" };
+  }
   const selectionChanged = !modelSelectionsEqual(current.modelSelection, target.modelSelection);
   if (selectionChanged && !instanceChanged) {
     switch (input.selectionTransition?.type) {

@@ -12,6 +12,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
@@ -28,15 +29,24 @@ import type {
   VcsStatusStreamEvent,
   VcsStatusSubscriptionInput,
 } from "@t3tools/contracts";
-import { DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL } from "@t3tools/contracts";
+import { DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL, GitCommandError } from "@t3tools/contracts";
 import { mergeGitStatusParts } from "@t3tools/shared/git";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { checkoutBusyThreads } from "../git/sharedCheckoutGuard.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as WorkspaceEntries from "../workspace/WorkspaceEntries.ts";
+import {
+  findGitCheckout,
+  gitCheckoutFingerprint,
+  gitHeadRefPath,
+  readGitHead,
+} from "./checkoutState.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 
@@ -150,6 +160,7 @@ interface CachedRemoteStatus extends CachedValue<VcsStatusRemoteResult | null> {
 }
 
 interface CachedLocalStatus extends CachedValue<VcsStatusLocalResult> {
+  readonly checkoutStamp: string | null;
   readonly includesBranchChanges: boolean;
 }
 
@@ -172,8 +183,15 @@ interface ActiveRemotePoller {
 
 export class VcsAutoPullPolicy extends Context.Reference<{
   readonly isEnabled: (cwd: string) => Effect.Effect<boolean, never>;
+  readonly isCheckoutIdle: (
+    cwd: string,
+    candidateCwds?: ReadonlyArray<string>,
+  ) => Effect.Effect<boolean, GitManagerServiceError>;
 }>("t3/vcs/VcsAutoPullPolicy", {
-  defaultValue: () => ({ isEnabled: () => Effect.succeed(false) }),
+  defaultValue: () => ({
+    isEnabled: () => Effect.succeed(false),
+    isCheckoutIdle: () => Effect.succeed(false),
+  }),
 }) {}
 
 export const layerAutoPullPolicy = Layer.effect(
@@ -181,7 +199,41 @@ export const layerAutoPullPolicy = Layer.effect(
   Effect.gen(function* () {
     const projects = yield* ProjectStore.ProjectStoreV2;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const projectionStore = yield* ProjectionStoreV2;
+    const context = yield* Effect.context<
+      FileSystem.FileSystem | GitWorkflowService.GitWorkflowService | Path.Path
+    >();
     return {
+      isCheckoutIdle: Effect.fn("VcsAutoPullPolicy.isCheckoutIdle")(function* (
+        cwd: string,
+        candidateCwds?: ReadonlyArray<string>,
+      ) {
+        const busy = yield* checkoutBusyThreads({
+          cwd,
+          ...(candidateCwds !== undefined ? { candidateCwds } : {}),
+          projects: projects
+            .list()
+            .pipe(
+              Effect.map((rows) =>
+                rows.map(({ projectId, workspaceRoot }) => ({ id: projectId, workspaceRoot })),
+              ),
+            ),
+          getShellSnapshot: projectionStore.getShellSnapshot,
+        }).pipe(
+          Effect.provideContext(context),
+          Effect.mapError(
+            (cause) =>
+              new GitCommandError({
+                operation: "VcsAutoPullPolicy.isCheckoutIdle",
+                command: "git pull",
+                cwd,
+                detail: "Could not check whether the checkout is idle.",
+                cause,
+              }),
+          ),
+        );
+        return busy.length === 0;
+      }),
       isEnabled: Effect.fn("VcsAutoPullPolicy.isEnabled")(
         function* (cwd: string) {
           const project = yield* projects.findActiveByWorkspaceRoot(cwd);
@@ -260,6 +312,7 @@ const normalizeCwd = (cwd: string) =>
 export const make = Effect.gen(function* () {
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
   const autoPullPolicy = yield* VcsAutoPullPolicy;
+  const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
   const workflow = yield* GitWorkflowService.GitWorkflowService;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const fs = yield* FileSystem.FileSystem;
@@ -291,6 +344,7 @@ export const make = Effect.gen(function* () {
     }
   >();
   let branchRevision = 0;
+  let checkoutRevision = 0;
   // A slow detailed read must not replace a newer HEAD-only observation.
   let branchObservation = 0;
   const publishBranch = Effect.fn("VcsStatusBroadcaster.publishBranch")(function* (
@@ -399,6 +453,41 @@ export const make = Effect.gen(function* () {
         }),
     );
 
+  const checkoutReadError = (cwd: string, cause: unknown) =>
+    new GitCommandError({
+      operation: "VcsStatusBroadcaster.readCheckoutState",
+      command: "git status",
+      cwd,
+      detail: "Could not read Git checkout state.",
+      cause,
+    });
+
+  const findGitDotRoot = Effect.fnUntraced(function* (cwd: string) {
+    let dir = path.resolve(cwd);
+    while (true) {
+      if (yield* fs.exists(path.join(dir, ".git"))) return dir;
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  });
+
+  const readCheckoutStamp = Effect.fn("VcsStatusBroadcaster.readCheckoutStamp")(function* (
+    cwd: string,
+  ) {
+    const repoRoot = yield* findGitDotRoot(cwd).pipe(
+      Effect.mapError((cause) => checkoutReadError(cwd, cause)),
+    );
+    if (repoRoot === null) return null;
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const checkout = await findGitCheckout(repoRoot);
+        return checkout === null ? null : gitCheckoutFingerprint(checkout.gitDir);
+      },
+      catch: (cause) => checkoutReadError(cwd, cause),
+    });
+  });
+
   const readLocalStatus = Effect.fn("VcsStatusBroadcaster.readLocalStatus")(function* (
     cwd: string,
   ) {
@@ -419,13 +508,26 @@ export const make = Effect.gen(function* () {
       cwd: string,
       read: { readonly local: VcsStatusLocalResult; readonly includesBranchChanges: boolean },
       observation: number,
-      options?: { publish?: boolean },
+      options?: { publish?: boolean; checkoutMutated?: boolean },
     ) {
-      const { local, includesBranchChanges } = read;
+      const { local: readStatus, includesBranchChanges } = read;
+      const checkoutStamp = yield* readCheckoutStamp(cwd);
+      const previous = (yield* getCachedStatus(cwd))?.local;
+      const checkoutChanged =
+        options?.checkoutMutated === true ||
+        previous?.checkoutStamp !== checkoutStamp ||
+        previous.value.refName !== readStatus.refName ||
+        previous.value.isRepo !== readStatus.isRepo;
+      if (checkoutChanged) yield* workspaceEntries.refresh(cwd, { checkoutOnly: true });
+      const local = {
+        ...readStatus,
+        checkoutRevision: checkoutChanged ? ++checkoutRevision : previous.value.checkoutRevision,
+      };
       const nextLocal = {
         fingerprint: fingerprintStatusPart(local),
         value: local,
         includesBranchChanges,
+        checkoutStamp,
       };
       const [localChanged, remoteCleared] = yield* Ref.modify(cacheRef, (cache) => {
         const previous = cache.get(cwd) ?? { local: null, remote: null };
@@ -515,7 +617,11 @@ export const make = Effect.gen(function* () {
             return cached.local.value;
           }
           const branch = yield* workflow.currentBranch(cwd);
-          if (branch === cached.local.value.refName) return confirm(cached.local.value);
+          if (
+            branch === cached.local.value.refName &&
+            (yield* readCheckoutStamp(cwd)) === cached.local.checkoutStamp
+          )
+            return confirm(cached.local.value);
         }
         yield* workflow.invalidateLocalStatus(cwd);
         return confirm(yield* loadLocalStatus(cwd, { publish: true }));
@@ -561,7 +667,7 @@ export const make = Effect.gen(function* () {
   }, Effect.scoped);
 
   const refreshLocalStatusCore = Effect.fn("VcsStatusBroadcaster.refreshLocalStatusCore")(
-    function* (cwd: string) {
+    function* (cwd: string, checkoutMutated = false) {
       const requestedAt = (localRefreshRequests.get(cwd) ?? 0) + 1;
       localRefreshRequests.set(cwd, requestedAt);
       return yield* localRefreshLocks.withLock(
@@ -569,6 +675,7 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const shared = localRefreshResults.get(cwd);
           if (
+            !checkoutMutated &&
             shared !== undefined &&
             shared.startedAt >= requestedAt &&
             (shared.includesBranchChanges || !wantsBranchChanges(cwd))
@@ -579,8 +686,12 @@ export const make = Effect.gen(function* () {
           yield* workflow.invalidateLocalStatus(cwd);
           const observation = ++branchObservation;
           const read = yield* readLocalStatus(cwd);
-          localRefreshResults.set(cwd, { startedAt, ...read });
-          return yield* updateCachedLocalStatus(cwd, read, observation, { publish: true });
+          const local = yield* updateCachedLocalStatus(cwd, read, observation, {
+            publish: true,
+            checkoutMutated,
+          });
+          localRefreshResults.set(cwd, { ...read, startedAt, local });
+          return local;
         }),
       );
     },
@@ -700,10 +811,13 @@ export const make = Effect.gen(function* () {
       )
         return null;
 
+      if (!(yield* autoPullPolicy.isCheckoutIdle(cwd, policyCwds))) {
+        return null;
+      }
       pullAttempted = true;
-      yield* workflow.pullCurrentBranch(cwd);
+      const pulled = yield* workflow.pullCurrentBranch(cwd);
       yield* workflow.invalidateStatus(cwd);
-      yield* refreshLocalStatusCore(cwd);
+      yield* refreshLocalStatusCore(cwd, pulled.status === "pulled");
       const { remote: refreshedRemote } = yield* readRemoteStatus(cwd, { refreshUpstream: false });
       yield* updateCachedRemoteStatus(cwd, refreshedRemote, { publish: true });
       return yield* getStatusParts(cwd);
@@ -831,7 +945,7 @@ export const make = Effect.gen(function* () {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
     const localDone = yield* Deferred.make<void>();
     // Owned by the broadcaster so a client disconnecting mid-switch still leaves status correct.
-    yield* refreshLocalStatusCore(cwd).pipe(
+    yield* refreshLocalStatusCore(cwd, true).pipe(
       Effect.ensuring(Deferred.succeed(localDone, undefined)),
       Effect.andThen(refreshRemoteAndLocalTotals(cwd, rawCwd, null)),
       Effect.ignoreCause({ log: true }),
@@ -1153,42 +1267,100 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const watchCheckedOutRef = (cwd: string, headPath: string) => {
+    const readRefPath = Effect.tryPromise({
+      try: async () => {
+        const head = await readGitHead(headPath);
+        return head === undefined ? undefined : gitHeadRefPath(path.dirname(headPath), head);
+      },
+      catch: (cause) => checkoutReadError(cwd, cause),
+    });
+    return Stream.fromEffect(readRefPath).pipe(
+      Stream.switchMap((refPath) => {
+        if (refPath === undefined) return Stream.empty;
+        const refDir = path.dirname(refPath);
+        return Stream.unwrap(
+          fs.exists(refDir).pipe(
+            Effect.map((exists) =>
+              exists
+                ? fs.watch(refDir).pipe(
+                    // On Windows a watch outlives its deleted directory and reports it ~150k times a second.
+                    Stream.takeUntilEffect((event) =>
+                      event._tag === "Remove"
+                        ? fs.exists(refDir).pipe(Effect.map((stillExists) => !stillExists))
+                        : Effect.succeed(false),
+                    ),
+                    Stream.filter((event) => path.resolve(refDir, event.path) === refPath),
+                  )
+                : Stream.empty,
+            ),
+          ),
+        );
+      }),
+      Stream.catch(() => Stream.empty),
+    );
+  };
+
   // Runs for the subscription lifetime, so tracing would leave a span open indefinitely.
   const watchHead = Effect.fnUntraced(function* (cwd: string, ready: Deferred.Deferred<void>) {
     const headPath = yield* workflow.headPath(cwd);
     if (headPath === null) return;
     const headDirectory = path.dirname(headPath);
-    // Git replaces HEAD by renaming HEAD.lock, which a watch on the file itself would lose.
-    yield* fs
-      .watch(headDirectory, {
-        onReady: () => Deferred.doneUnsafe(ready, Exit.void),
-      })
-      .pipe(
-        // On Windows a watch outlives its deleted directory and reports it ~150k times a second.
-        Stream.takeUntilEffect((event) =>
-          event._tag === "Remove"
-            ? fs.exists(headDirectory).pipe(Effect.map((exists) => !exists))
-            : Effect.succeed(false),
-        ),
-        // A terminal commit moves the branch ref but not HEAD; it always rewrites the index beside it.
-        Stream.filter((event) => {
-          const name = path.basename(event.path);
-          return name === "HEAD" || name === "index";
-        }),
-        // On arrival: the cache keeps the old branch until reads below land, and they can retry.
-        Stream.tap(() =>
-          Effect.sync(() => {
-            branchConfirmedUnder.delete(cwd);
-            headGenerations.set(cwd, (headGenerations.get(cwd) ?? 0) + 1);
-          }),
-        ),
-        // A rebase moves HEAD many times; refresh once for whatever arrived during a refresh.
-        Stream.buffer({ capacity: 1, strategy: "sliding" }),
-        Stream.mapEffect(() => retryCheckedOutRef(cwd, publishCheckedOutRef(cwd))),
-        // Detailed status waits behind its own reads; the branch keeps up on the stage above.
-        Stream.buffer({ capacity: 1, strategy: "sliding" }),
-        Stream.runForEach(() => retryCheckedOutRef(cwd, reconcileCheckedOutRef(cwd))),
-      );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const headChanges = yield* Effect.acquireRelease(Queue.sliding<void>(1), (queue) =>
+          Queue.shutdown(queue),
+        );
+        // Git replaces HEAD by renaming HEAD.lock, which a watch on the file itself would lose.
+        const checkoutEvents = fs
+          .watch(headDirectory, {
+            onReady: () => Deferred.doneUnsafe(ready, Exit.void),
+          })
+          .pipe(
+            // On Windows a watch outlives its deleted directory and reports it ~150k times a second.
+            Stream.takeUntilEffect((event) =>
+              event._tag === "Remove"
+                ? fs.exists(headDirectory).pipe(Effect.map((exists) => !exists))
+                : Effect.succeed(false),
+            ),
+            // A terminal commit moves the branch ref but not HEAD; it always rewrites the index beside it.
+            Stream.filter((event) => {
+              const name = path.basename(event.path);
+              return name === "HEAD" || name === "index";
+            }),
+            Stream.tap((event) =>
+              path.basename(event.path) === "HEAD"
+                ? Queue.offer(headChanges, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+            ),
+          );
+        const refEvents = Stream.concat(Stream.make(undefined), Stream.fromQueue(headChanges)).pipe(
+          Stream.switchMap(() => watchCheckedOutRef(cwd, headPath)),
+        );
+        yield* Stream.merge(checkoutEvents, refEvents, { haltStrategy: "left" }).pipe(
+          // On arrival: the cache keeps the old branch until reads below land, and they can retry.
+          Stream.tap(() =>
+            Effect.sync(() => {
+              branchConfirmedUnder.delete(cwd);
+              headGenerations.set(cwd, (headGenerations.get(cwd) ?? 0) + 1);
+            }),
+          ),
+          // A rebase moves HEAD many times; refresh once for whatever arrived during a refresh.
+          Stream.buffer({ capacity: 1, strategy: "sliding" }),
+          Stream.mapEffect(() => retryCheckedOutRef(cwd, publishCheckedOutRef(cwd))),
+          // Detailed status waits behind its own reads; the branch keeps up on the stage above.
+          Stream.buffer({ capacity: 1, strategy: "sliding" }),
+          Stream.runForEach(() =>
+            retryCheckedOutRef(
+              cwd,
+              workspaceEntries
+                .refresh(cwd, { checkoutOnly: true })
+                .pipe(Effect.andThen(reconcileCheckedOutRef(cwd))),
+            ),
+          ),
+        );
+      }),
+    );
   });
 
   const retainHeadWatcher = Effect.fn("VcsStatusBroadcaster.retainHeadWatcher")(function* (

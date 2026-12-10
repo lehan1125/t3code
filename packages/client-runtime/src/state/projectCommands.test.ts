@@ -86,6 +86,26 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
                     },
               );
             }),
+          [WS_METHODS.projectsListEntries]: () =>
+            Effect.sync(() => ({
+              entries: [{ kind: "file", path: readResponse.contents }],
+              truncated: false,
+            })),
+          [WS_METHODS.projectsSearchEntries]: () =>
+            Effect.sync(() => ({
+              entries: [{ kind: "file", path: readResponse.contents }],
+              truncated: false,
+            })),
+          [WS_METHODS.projectsListIgnoredFiles]: () =>
+            Effect.sync(() => ({
+              files: [{ path: readResponse.contents, byteLength: file.byteLength }],
+              truncated: false,
+            })),
+          [WS_METHODS.projectsSearchContents]: () =>
+            Effect.sync(() => ({
+              matches: [{ path: readResponse.contents }],
+              truncated: false,
+            })),
           [WS_METHODS.projectsWriteFile]: () =>
             Effect.sync(() => {
               file.byteLength = 10;
@@ -162,8 +182,78 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     metadataRequests,
     missingMetadataPaths,
     readResponse,
+    file,
+    supervisor,
   };
 });
+
+it.effect(
+  "invalidates cached workspace queries, contents and thread-retained metadata together",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const target = { environmentId: ENVIRONMENT_ID, input: { cwd: "/repo" } };
+      const threadId = ThreadId.make("workspace-revision");
+      const metadata = h.commands.fileMetadata({
+        environmentId: ENVIRONMENT_ID,
+        input: { path: "/repo/foo", threadId },
+      });
+      h.registry.mount(h.commands.fileMetadataThread({ environmentId: ENVIRONMENT_ID, threadId }));
+      h.registry.mount(metadata);
+      const list = h.commands.listEntries(target);
+      const search = h.commands.searchEntries({
+        ...target,
+        input: { cwd: "/repo", query: "foo", limit: 10 },
+      });
+      const ignored = h.commands.listIgnoredFiles(target);
+      const content = h.commands.searchContents({
+        ...target,
+        input: {
+          cwd: "/repo",
+          query: "foo",
+          limit: 10,
+          caseSensitive: false,
+          wholeWord: false,
+          useRegex: false,
+        },
+      });
+      const file = h.commands.readFile({ ...target, input: { cwd: "/repo", relativePath: "foo" } });
+      const workspaceQueries: ReadonlyArray<Atom.Atom<unknown>> = [
+        list,
+        search,
+        ignored,
+        content,
+        file,
+      ];
+      for (const atom of workspaceQueries) h.registry.mount(atom);
+      const read = <A, E>(atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>) =>
+        AtomRegistry.getResult(h.registry, atom, { suspendOnWaiting: true });
+      const current = Effect.all([
+        read(list),
+        read(search),
+        read(ignored),
+        read(content),
+        read(file),
+        read(metadata),
+      ]);
+      const initial = yield* current;
+      expect(initial[4].contents).toBe("old");
+      expect(initial[5]?.byteLength).toBe(5);
+      h.readResponse.contents = "new";
+      h.file.byteLength = 10;
+
+      yield* h.commands
+        .invalidateWorkspace(target, h.registry)
+        .pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, h.supervisor));
+      const [listed, searched, ignoredFiles, matches, contents, metadataAfter] = yield* current;
+      expect(listed.entries[0]?.path).toBe("new");
+      expect(searched.entries[0]?.path).toBe("new");
+      expect(ignoredFiles.files[0]?.path).toBe("new");
+      expect(matches.matches[0]?.path).toBe("new");
+      expect(contents.contents).toBe("new");
+      expect(metadataAfter?.byteLength).toBe(10);
+    }),
+);
 
 describe("workspace file metadata", () => {
   it.effect.each(["move", "delete"] as const)(

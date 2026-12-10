@@ -1,3 +1,4 @@
+import { revisionedQuery } from "./revisionedQuery";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import { msg } from "gt-react";
@@ -380,6 +381,7 @@ interface ProjectContentSearchTarget {
   readonly caseSensitive: boolean;
   readonly wholeWord: boolean;
   readonly useRegex: boolean;
+  readonly workspaceRevision?: string | null;
 }
 
 export function useProjectContentSearch(
@@ -403,17 +405,20 @@ export function useProjectContentSearch(
       !queryTooLong &&
       debouncedQuery.trim().length > 0 &&
       debouncedQuery.length <= PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH
-      ? projectContentSearch({
-          environmentId: target.environmentId,
-          input: {
-            cwd: target.cwd,
-            query: debouncedQuery,
-            limit: PROJECT_CONTENT_SEARCH_LIMIT,
-            caseSensitive: target.caseSensitive,
-            wholeWord: target.wholeWord,
-            useRegex: target.useRegex,
-          },
-        })
+      ? revisionedQuery(
+          projectContentSearch({
+            environmentId: target.environmentId,
+            input: {
+              cwd: target.cwd,
+              query: debouncedQuery,
+              limit: PROJECT_CONTENT_SEARCH_LIMIT,
+              caseSensitive: target.caseSensitive,
+              wholeWord: target.wholeWord,
+              useRegex: target.useRegex,
+            },
+          }),
+          target.workspaceRevision,
+        )
       : null,
     resolve,
   );

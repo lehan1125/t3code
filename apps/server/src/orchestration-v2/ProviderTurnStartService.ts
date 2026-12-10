@@ -2118,6 +2118,7 @@ export const layer: Layer.Layer<
         providerSessionId,
         appThreadId: projection.thread.id,
         ownerNodeId: providerThread.ownerNodeId,
+        workspaceCwd: resolvedRuntimePolicy.cwd ?? checkpointScope.cwd,
         firstRunOrdinal: providerThread.firstRunOrdinal ?? run.ordinal,
         lastRunOrdinal: run.ordinal,
         handoffIds:

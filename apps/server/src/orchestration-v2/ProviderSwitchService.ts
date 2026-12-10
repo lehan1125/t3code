@@ -40,6 +40,7 @@ export interface ProviderSwitchServiceV2Shape {
       "thread" | "providerSessions" | "providerThreads"
     >;
     readonly targetModelSelection: ModelSelection;
+    readonly workspace?: { readonly current: string; readonly target: string };
   }) => Effect.Effect<ProviderSwitchPlanV2, ProviderSwitchPlanError>;
 }
 
@@ -62,7 +63,7 @@ export const layer: Layer.Layer<
     const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
     return ProviderSwitchServiceV2.of({
       plan: Effect.fn("ProviderSwitchService.plan")(
-        function* ({ projection, targetModelSelection }) {
+        function* ({ projection, targetModelSelection, workspace }) {
           const current = projection.thread.modelSelection;
           const instanceChanged = current.instanceId !== targetModelSelection.instanceId;
           const getMetadata = (instanceId: typeof current.instanceId) =>
@@ -115,7 +116,7 @@ export const layer: Layer.Layer<
               : undefined;
           // A selection change keeps the thread where it is. A shared session's cwd is the
           // workspace of whichever thread opened it, not a move of this thread.
-          const workspace =
+          const selectionWorkspace =
             projection.thread.worktreePath ?? currentSession?.cwd ?? "<unresolved-workspace>";
           const transition =
             Option.isNone(targetInstance) || Option.isNone(targetAdapter)
@@ -137,7 +138,7 @@ export const layer: Layer.Layer<
                           modelSelection: current,
                           runtimeMode: projection.thread.runtimeMode,
                           interactionMode: projection.thread.interactionMode,
-                          workspace,
+                          workspace: workspace?.current ?? selectionWorkspace,
                         },
                   target: {
                     driver: targetInstance.value.driver,
@@ -148,7 +149,10 @@ export const layer: Layer.Layer<
                     modelSelection: targetModelSelection,
                     runtimeMode: projection.thread.runtimeMode,
                     interactionMode: projection.thread.interactionMode,
-                    workspace,
+                    workspace: workspace?.target ?? selectionWorkspace,
+                    supportsResumeAcrossWorkspaceChange:
+                      targetInstance.value.capabilities.sessions
+                        .supportsResumeAcrossWorkspaceChange === true,
                     available: targetInstance.value.enabled,
                   },
                   ...(selectionTransition === undefined ? {} : { selectionTransition }),
@@ -165,10 +169,21 @@ export const layer: Layer.Layer<
               if (!isLiveProviderSession(session)) return false;
               if (transition.type === "restart_and_resume") {
                 // Release only the replaced session; peers can serve pooled or delegated bindings.
-                return session.id === currentSession?.id;
+                return (
+                  session.id === (currentProviderThread?.providerSessionId ?? currentSession?.id) &&
+                  (workspace === undefined ||
+                    workspace.current === workspace.target ||
+                    !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession)
+                );
               }
               if (transition.type === "create_with_handoff") {
-                return session.providerInstanceId !== targetModelSelection.instanceId;
+                return (
+                  session.providerInstanceId !== targetModelSelection.instanceId ||
+                  (workspace !== undefined &&
+                    workspace.current !== workspace.target &&
+                    session.id === currentProviderThread?.providerSessionId &&
+                    !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession)
+                );
               }
               return false;
             })
