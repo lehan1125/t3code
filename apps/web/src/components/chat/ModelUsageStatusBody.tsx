@@ -5,7 +5,6 @@ import {
 } from "@t3tools/contracts";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
-import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import { makeWindow } from "@t3tools/shared/usageFormat";
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
@@ -14,7 +13,6 @@ import { GaugeIcon } from "lucide-react";
 import { useState } from "react";
 
 import { usePrimarySettings } from "~/hooks/useSettings";
-import { formatContextWindowTokens } from "~/lib/contextWindow";
 import { cn } from "~/lib/utils";
 import { formatEnvironmentQueryError, useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
@@ -24,9 +22,7 @@ import { formatFullTimestamp } from "~/timestampFormat";
 import { Button } from "../ui/button";
 import { PopoverTitle } from "../ui/popover";
 import { PROVIDER_ORDER, PROVIDER_PRESENTATION } from "../usage/usageProviders";
-import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import {
-  contextUsedPercent,
   newestCheck,
   type ModelQuotaWindow,
   type resolveModelQuotas,
@@ -104,49 +100,138 @@ function QuotaWindow({ window, now }: { readonly window: ModelQuotaWindow; reado
   );
 }
 
-function CurrentContext({ context }: { readonly context: ContextWindowSnapshot }) {
+function ModelUsageHeader({
+  provider,
+  providerName,
+  modelName,
+}: {
+  readonly provider: ServerProvider | undefined;
+  readonly providerName: string | undefined;
+  readonly modelName: string | null;
+}) {
   const gt = useGT();
-  const m = useMessages();
-  const percent = contextUsedPercent(context);
-  const { maxTokens, usedTokens, autoCompactThreshold } = context;
-  const tokens = formatContextWindowTokens(usedTokens);
-  const threshold = autoCompactThreshold && autoCompactThreshold > 0 ? autoCompactThreshold : null;
-  const tick =
-    threshold && maxTokens && threshold < maxTokens ? (threshold / maxTokens) * 100 : null;
   return (
-    <section className="grid gap-1.5 border-t pt-3">
-      <div className="flex items-baseline justify-between gap-2">
-        <h3 className="font-medium">{gt("Context window")}</h3>
-        {percent !== null && (
-          <span className="tabular-nums">{gt("{used}% used", { used: percent })}</span>
+    <header className="flex items-center gap-2">
+      {provider && providerName ? (
+        <ProviderInstanceIcon
+          driverKind={provider.driver}
+          displayName={providerName}
+          accentColor={provider.accentColor}
+        />
+      ) : (
+        <GaugeIcon aria-hidden className="size-5 shrink-0" />
+      )}
+      <div className="grid min-w-0 gap-1">
+        <PopoverTitle className="wrap-break-word">{modelName ?? gt("Model usage")}</PopoverTitle>
+        {providerName && (
+          <p className="wrap-break-word text-muted-foreground">
+            {providerName}
+            {provider?.auth.label ? ` · ${provider.auth.label}` : null}
+          </p>
         )}
       </div>
-      {percent !== null && (
-        <UsageBar percent={percent} tick={tick} tone={limitTone(100 - percent)} />
-      )}
-      <p className="text-muted-foreground">
-        {maxTokens && maxTokens > 0
-          ? gt("{used} of {max} tokens", {
-              used: tokens,
-              max: formatContextWindowTokens(maxTokens),
-            })
-          : gt("{usedTokens} tokens used", { usedTokens: tokens })}
-      </p>
-      {(threshold !== null || context.compactsAutomatically) && (
+    </header>
+  );
+}
+
+function ModelUsageLimitsSection({
+  quota,
+}: {
+  readonly quota: ReturnType<typeof resolveModelQuotas> & { readonly now: number };
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    <section className="grid gap-1.5 border-t pt-3">
+      <h3 className="font-medium">{gt("Usage limits")}</h3>
+      {quota.windows.length > 0 ? (
+        <ul className="grid gap-2.5">
+          {quota.windows.map((window) => (
+            <QuotaWindow key={window.key} window={window} now={quota.now} />
+          ))}
+        </ul>
+      ) : (
         <p className="text-muted-foreground">
-          {formatContextWindowCompactionMessage(threshold, m)}
+          {quota.instanceLimits?.unavailable
+            ? limitsNotice(quota.instanceLimits, m)
+            : gt("No quota windows are reported for this model.")}
         </p>
       )}
     </section>
   );
 }
 
-type ModelUsageStatusBodyProps = {
+function ModelUsageFooter({
+  checkedAt,
+  refreshing,
+  onRefresh,
+}: {
+  readonly checkedAt: string | undefined;
+  readonly refreshing: boolean;
+  readonly onRefresh: () => void;
+}) {
+  const gt = useGT();
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  return (
+    <footer className="flex flex-wrap items-center gap-2 border-t pt-3">
+      {checkedAt && (
+        <p className="w-full text-muted-foreground">
+          {gt("Last checked {time}", { time: formatFullTimestamp(checkedAt, timestampFormat) })}
+        </p>
+      )}
+      <Button size="xs" variant="outline" onClick={onRefresh} disabled={refreshing}>
+        {gt("Refresh", { $context: "verb, reload data" })}
+      </Button>
+      <Button size="xs" variant="ghost-muted" render={<Link to="/usage" />}>
+        {gt("All usage")}
+      </Button>
+    </footer>
+  );
+}
+
+function useModelUsageRefresh(input: {
+  readonly environmentId: EnvironmentId;
+  readonly hasSelector: boolean;
+  readonly summaryPending: boolean;
+  readonly refreshSummary: () => void;
+}) {
+  const m = useMessages();
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
+    reportFailure: false,
+  });
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const refresh = () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    setRefreshError(null);
+    if (
+      input.hasSelector &&
+      !input.summaryPending &&
+      readEnvironmentScope(input.environmentId, AuthDiagnosticsReadScope)
+    ) {
+      input.refreshSummary();
+    }
+    void settlePromise(() =>
+      refreshUsageLimits(input.environmentId, () =>
+        refreshProviders({ environmentId: input.environmentId, input: { refreshUsage: true } }),
+      ),
+    ).then((result) => {
+      const command = result._tag === "Failure" ? result : result.value;
+      if (command?._tag === "Failure") {
+        setRefreshError(formatEnvironmentQueryError(command.cause, m));
+      }
+      setRefreshing(false);
+    });
+  };
+  return { refreshing, refreshError, refresh };
+}
+
+export type ModelUsageStatusBodyProps = {
   readonly environmentId: EnvironmentId;
   readonly provider: ServerProvider | undefined;
   readonly providerName: string | undefined;
   readonly model: string | null;
-  readonly context: ContextWindowSnapshot | null;
   readonly quota: ReturnType<typeof resolveModelQuotas> & { readonly now: number };
 };
 
@@ -155,18 +240,10 @@ export function ModelUsageStatusBody({
   provider,
   providerName,
   model,
-  context,
   quota,
 }: ModelUsageStatusBodyProps) {
-  const gt = useGT();
   const m = useMessages();
-  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const canReadDiagnostics = useEnvironmentScope(environmentId, AuthDiagnosticsReadScope);
-  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
-    reportFailure: false,
-  });
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
   const usageProvider = PROVIDER_ORDER.find(
     (kind) => PROVIDER_PRESENTATION[kind].driverKind === provider?.driver,
   );
@@ -194,92 +271,29 @@ export function ModelUsageStatusBody({
       ...quota.windows.map((window) => window.checkedAt),
     ]) ??
     summary?.readAt ??
-    provider?.checkedAt ??
-    context?.updatedAt;
+    provider?.checkedAt;
   const modelName =
     provider?.models.find(
       (entry) => entry.slug === model || (model && entry.aliases?.includes(model)),
     )?.name ?? model;
-  const refresh = () => {
-    if (refreshing) return;
-    setRefreshing(true);
-    setRefreshError(null);
-    if (
-      selector &&
-      !summaryQuery.isPending &&
-      readEnvironmentScope(environmentId, AuthDiagnosticsReadScope)
-    )
-      summaryQuery.refresh();
-    void settlePromise(() =>
-      refreshUsageLimits(environmentId, () =>
-        refreshProviders({ environmentId, input: { refreshUsage: true } }),
-      ),
-    ).then((result) => {
-      const command = result._tag === "Failure" ? result : result.value;
-      if (command?._tag === "Failure")
-        setRefreshError(formatEnvironmentQueryError(command.cause, m));
-      setRefreshing(false);
-    });
-  };
+  const { refreshing, refreshError, refresh } = useModelUsageRefresh({
+    environmentId,
+    hasSelector: selector !== null,
+    summaryPending: summaryQuery.isPending,
+    refreshSummary: summaryQuery.refresh,
+  });
 
   return (
     <div className="grid gap-3 text-xs">
-      <header className="flex items-center gap-2">
-        {provider && providerName ? (
-          <ProviderInstanceIcon
-            driverKind={provider.driver}
-            displayName={providerName}
-            accentColor={provider.accentColor}
-          />
-        ) : (
-          <GaugeIcon aria-hidden className="size-5 shrink-0" />
-        )}
-        <div className="grid min-w-0 gap-1">
-          <PopoverTitle className="wrap-break-word">{modelName ?? gt("Model usage")}</PopoverTitle>
-          {providerName && (
-            <p className="wrap-break-word text-muted-foreground">
-              {providerName}
-              {provider?.auth.label ? ` · ${provider.auth.label}` : null}
-            </p>
-          )}
-        </div>
-      </header>
+      <ModelUsageHeader provider={provider} providerName={providerName} modelName={modelName} />
       {summary && <RecentModelUsage summary={summary} environmentId={environmentId} />}
-      <section className="grid gap-1.5 border-t pt-3">
-        <h3 className="font-medium">{gt("Usage limits")}</h3>
-        {quota.windows.length > 0 ? (
-          <ul className="grid gap-2.5">
-            {quota.windows.map((window) => (
-              <QuotaWindow key={window.key} window={window} now={quota.now} />
-            ))}
-          </ul>
-        ) : (
-          <p className="text-muted-foreground">
-            {quota.instanceLimits?.unavailable
-              ? limitsNotice(quota.instanceLimits, m)
-              : gt("No quota windows are reported for this model.")}
-          </p>
-        )}
-      </section>
-      {context && <CurrentContext context={context} />}
+      <ModelUsageLimitsSection quota={quota} />
       {refreshError && (
         <p role="alert" className="text-error-foreground">
           {refreshError}
         </p>
       )}
-      <footer className="flex flex-wrap items-center gap-2 border-t pt-3">
-        {checkedAt && (
-          <p className="w-full text-muted-foreground">
-            {gt("Last checked {time}", { time: formatFullTimestamp(checkedAt, timestampFormat) })}
-          </p>
-        )}
-        <Button size="xs" variant="outline" onClick={refresh} disabled={refreshing}>
-          {gt("Refresh", { $context: "verb, reload data" })}
-        </Button>
-        <Button size="xs" variant="ghost-muted" render={<Link to="/usage" />}>
-          {gt("All usage")}
-        </Button>
-      </footer>
+      <ModelUsageFooter checkedAt={checkedAt} refreshing={refreshing} onRefresh={refresh} />
     </div>
   );
 }

@@ -45,9 +45,10 @@ import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { ModelUsageStatus } from "./ModelUsageStatus";
+import { ChatHeaderStatus } from "./ChatHeaderStatus";
 import type { ThreadDetailsUsageInput } from "./ThreadDetailsUsage";
-import { ServerStatus } from "./ServerStatus";
+
+const HEADER_STATUS_COLLAPSE_WIDTH_PX = 400;
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -98,6 +99,7 @@ export const ChatHeader = memo(function ChatHeader({
   const interfaceFont = useClientSettings((settings) => settings.fontFamilySans);
   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
+  const [statusCollapsed, setStatusCollapsed] = useState(false);
   const activeThreadRef = scopeThreadRef(activeThreadEnvironmentId, activeThreadId);
   const canOperateThread = useEnvironmentScope(
     activeThreadEnvironmentId,
@@ -167,6 +169,21 @@ export const ChatHeader = memo(function ChatHeader({
     interfaceFont,
     isRenamingTitle,
   ]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks header container width via ResizeObserver so status popovers unmount cleanly across the collapse breakpoint
+  useEffect(() => {
+    const container = breadcrumbContainerRef.current;
+    if (!container || !serverStatusVisible) return;
+    const measure = () => {
+      const style = getComputedStyle(container);
+      const contentWidth =
+        container.clientWidth -
+        (Number.parseFloat(style.paddingLeft) || 0) -
+        (Number.parseFloat(style.paddingRight) || 0);
+      if (contentWidth > 0) setStatusCollapsed(contentWidth <= HEADER_STATUS_COLLAPSE_WIDTH_PX);
+    };
+    measure();
+    return observeResize(container, measure);
+  }, [serverStatusVisible]);
   const renameCommittedRef = useRef(false);
   const startRename = () => {
     if (
@@ -418,14 +435,12 @@ export const ChatHeader = memo(function ChatHeader({
       </WorkspaceBreadcrumb>
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
       {serverStatusVisible ? (
-        <div className="flex shrink-0 items-center gap-0.5">
-          <ServerStatus environmentId={activeThreadEnvironmentId} />
-          <ModelUsageStatus
-            key={JSON.stringify([activeThreadEnvironmentId, activeThreadId])}
-            environmentId={activeThreadEnvironmentId}
-            {...modelUsage}
-          />
-        </div>
+        <ChatHeaderStatus
+          environmentId={activeThreadEnvironmentId}
+          threadId={activeThreadId}
+          modelUsage={modelUsage}
+          collapsed={statusCollapsed}
+        />
       ) : null}
     </div>
   );

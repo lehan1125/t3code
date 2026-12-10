@@ -1,3 +1,4 @@
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import type { ChatComposerProps } from "./ChatComposer";
 import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -5,6 +6,7 @@ import { type AppModelOption } from "../../modelSelection";
 import { useGT, useMessages } from "gt-react";
 import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
+import { ComposerContextStatus } from "./ComposerContextStatus";
 import { ComposerControl } from "./ComposerControl";
 import {
   ComposerFooterModeControls,
@@ -87,6 +89,7 @@ export function ComposerControlsBar(props: {
   onModelPickerOpenChange: (open: boolean) => void;
   modelPickerIconClassName: string | undefined;
   getModelDisabledReason: ChatComposerProps["getModelDisabledReason"];
+  contextWindow: ContextWindowSnapshot | null;
 }) {
   const {
     environmentId,
@@ -131,6 +134,7 @@ export function ComposerControlsBar(props: {
     onModelPickerOpenChange,
     modelPickerIconClassName,
     getModelDisabledReason,
+    contextWindow,
   } = props;
   const accessMatchesDefault = compatibleRuntimeMode === defaultRuntimeMode;
   const {
@@ -183,6 +187,16 @@ export function ComposerControlsBar(props: {
         },
       ]
     : [];
+  // Use only the provider-reported model so pending draft model switches never mislabel the active context snapshot.
+  const contextModelName = reportedModelSelection
+    ? (modelOptionsByInstance
+        .get(reportedModelSelection.instanceId)
+        ?.find(
+          (option) =>
+            option.slug === reportedModelSelection.model ||
+            option.aliases?.includes(reportedModelSelection.model),
+        )?.name ?? (reportedModelSelection.model.length > 0 ? reportedModelSelection.model : null))
+    : null;
   // Its own element, so typing (which rebuilds the controls around it) leaves it cached.
   const composerModelPicker = (
     <ComposerModelPicker
@@ -265,6 +279,12 @@ export function ComposerControlsBar(props: {
     </ComposerControl>
   ) : (
     <>
+      <ComposerContextStatus
+        context={contextWindow}
+        modelName={contextModelName}
+        size={controlSize}
+        hidden={composerControlsHidden}
+      />
       {composerModelPicker}
 
       <>

@@ -1,3 +1,5 @@
+import "~/index.css";
+
 import {
   AuthDiagnosticsReadScope,
   EnvironmentId,
@@ -132,7 +134,7 @@ function setup(canReadDiagnostics: boolean) {
   state.refreshProviders.mockReset().mockResolvedValue(AsyncResult.success({ providers: [] }));
 }
 
-function codexStatus(used: number) {
+function codexStatus(used: number, widthPx?: number) {
   const withLimits: ServerProvider = {
     ...codex,
     usageLimits: {
@@ -157,7 +159,7 @@ function codexStatus(used: number) {
       ],
     },
   };
-  return (
+  const node = (
     <ModelUsageStatus
       environmentId={environmentId}
       providerInstanceId={codex.instanceId}
@@ -166,6 +168,13 @@ function codexStatus(used: number) {
       sources={[]}
       contextWindow={null}
     />
+  );
+  return widthPx === undefined ? (
+    node
+  ) : (
+    <div className="@container" style={{ width: widthPx }}>
+      {node}
+    </div>
   );
 }
 
@@ -190,14 +199,29 @@ function geminiStatus() {
   );
 }
 
-it("shows the tightest applicable quota, matching warning and error thresholds as the snapshot changes", async () => {
+it("shows 5h and weekly quotas with per-window tones and collapses to the tighter window at <= 520px", async () => {
   setup(false);
-  await using screen = await render(codexStatus(80));
-  const warning = screen.getByRole("button", { name: "Model usage: 20% left" });
-  expect(warning.element().querySelector(".text-warning-foreground")).not.toBeNull();
-  await screen.rerender(codexStatus(90));
-  const critical = screen.getByRole("button", { name: "Model usage: 10% left" });
-  expect(critical.element().querySelector(".text-error-foreground")).not.toBeNull();
+  await using screen = await render(codexStatus(80, 600));
+  const warning = screen.getByRole("button", {
+    name: "Model usage: Session 20% left · Weekly 85% left",
+  });
+  await expect.element(warning).toBeVisible();
+  expect(warning.element().querySelector(".text-warning-foreground")?.textContent).toBe("20%");
+  expect(warning.element().querySelector(".text-error-foreground")).toBeNull();
+  await expect.element(screen.getByText("5h")).toBeVisible();
+  await expect.element(screen.getByText("wk")).toBeVisible();
+  await expect.element(screen.getByText("85%")).toBeVisible();
+
+  await screen.rerender(codexStatus(90, 460));
+  const critical = screen.getByRole("button", {
+    name: "Model usage: Session 10% left · Weekly 85% left",
+  });
+  expect(critical.element().querySelector(".text-error-foreground")?.textContent).toBe("10%");
+  await expect.element(screen.getByText("10%")).toBeVisible();
+  await expect.element(screen.getByText("5h")).not.toBeVisible();
+  await expect.element(screen.getByText("wk")).not.toBeVisible();
+  await expect.element(screen.getByText("85%")).not.toBeVisible();
+
   await critical.click();
   await expect.element(page.getByRole("heading", { name: "GPT-5.4" })).toBeVisible();
   await expect.element(page.getByText("Resets in 1h 0m")).toBeVisible();
@@ -206,10 +230,10 @@ it("shows the tightest applicable quota, matching warning and error thresholds a
   expect(state.summaryRequest).not.toHaveBeenCalled();
 });
 
-it("keeps the Gemini context accessible and lazily reads and refreshes exact model totals", async () => {
+it("does not display context in model usage and lazily reads and refreshes exact model totals", async () => {
   setup(true);
   await using screen = await render(geminiStatus());
-  const trigger = screen.getByRole("button", { name: "Model usage: context 42% used" });
+  const trigger = screen.getByRole("button", { name: "Model usage", exact: true });
   await expect.element(trigger).toBeVisible();
   expect(state.summaryRequest).not.toHaveBeenCalled();
 
@@ -219,8 +243,8 @@ it("keeps the Gemini context accessible and lazily reads and refreshes exact mod
   await expect
     .element(page.getByText("No quota windows are reported for this model."))
     .toBeVisible();
-  await expect.element(page.getByText("42k of 100k tokens")).toBeVisible();
-  await expect.element(page.getByText(/compacts automatically at/i)).toBeVisible();
+  await expect.element(page.getByText("Context window")).not.toBeInTheDocument();
+  await expect.element(page.getByText("42k of 100k tokens")).not.toBeInTheDocument();
   const recent = page.getByRole("region", { name: "Recent model usage" });
   await expect.element(recent.getByText("2.32K")).toBeVisible();
   await expect.element(recent.getByText("$0.72")).toBeVisible();
@@ -272,9 +296,11 @@ it("switches the quota meter between Gemini and Claude/GPT buckets", async () =>
     />
   );
   await using screen = await render(meter(gemini));
-  await expect.element(screen.getByRole("button", { name: "Model usage: 0% left" })).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Model usage: Gemini · 5-hour 0% left" }))
+    .toBeVisible();
   await screen.rerender(meter("claude-opus-5-5"));
-  await screen.getByRole("button", { name: "Model usage: 100% left" }).click();
+  await screen.getByRole("button", { name: "Model usage: Claude/GPT · 5-hour 100% left" }).click();
   await expect.element(page.getByText("Claude/GPT · 5-hour")).toBeVisible();
   await expect.element(page.getByText("Gemini · 5-hour")).not.toBeInTheDocument();
   await userEvent.keyboard("{Escape}");
